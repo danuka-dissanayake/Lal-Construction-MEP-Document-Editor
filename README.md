@@ -110,7 +110,7 @@ The Manager has a separate email/password account system; it does not reuse Fire
 
 - `admin` accounts can browse folders and view PDFs. They cannot upload, create folders, or delete content.
 - `superadmin` can create nested folders, upload PDFs, delete PDFs, delete empty folders, and manage Admin accounts. Delete a folder's contents and subfolders before deleting the folder itself.
-- Manager PDFs are limited to 25 MB each. The viewer does not provide a download action, but a website cannot prevent an authorized viewer from copying content they can see.
+- Manager PDFs are limited to 25 MB each. The viewer automatically fits portrait and landscape pages, supports fit-width and 90-degree rotation, handles password-protected PDFs, and rerenders safely when the browser or device orientation changes. Canvas memory is bounded for unusually large pages; damaged or unsupported PDFs show a retryable error. The viewer does not provide a download action, but a website cannot prevent an authorized viewer from copying content they can see.
 - The page is not linked from the website and is marked `noindex`; neither measure replaces the server-side checks.
 
 For local testing, copy `cloudflare/.dev.vars.example` to `cloudflare/.dev.vars` and use random local-only values. Vite proxies same-origin `/api/manager` requests to the local Worker, so do not set a localhost API URL in browser configuration. Run the local D1 migration, Worker, and Vite app in separate terminals:
@@ -124,6 +124,7 @@ npm run dev
 ## Build and deploy
 
 ```bash
+npm test
 npm run build
 npm run preview
 ```
@@ -135,7 +136,8 @@ This is a static Vite app and can be hosted on Vercel or another static host. Co
 - Sign up and sign in with Firebase email/password authentication.
 - Assign Preview, Edit, and Edit & Preview roles from the admin panel.
 - Open a PDF from disk or drag and drop it into the editor.
-- Scroll through multipage documents with lazy page and thumbnail rendering, page navigation, zoom controls, and fit-to-page.
+- Render portrait, landscape, and intrinsically rotated pages with bundled PDF.js CMaps/standard fonts, memory-bounded high-DPI canvases, and lazy page/thumbnail rendering.
+- Scroll through multipage documents with page navigation, zoom controls, and fit-to-page.
 - Add text boxes and typed signatures; highlight or cover content; create sticky notes; and select, move, resize, or erase annotations.
 - Draw with separate Pencil and Pen tools, each with adjustable thickness and color.
 - Add rectangles, squares, circles, ovals, lines, arrows, triangles, diamonds, pentagons, hexagons, and stars with adjustable stroke weight and color.

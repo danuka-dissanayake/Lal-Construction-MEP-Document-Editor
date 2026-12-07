@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -42,9 +43,11 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { canDownloadEdited, canDownloadOriginal, canEdit, ROLE_LABELS } from './auth/roles.js';
+import { calculatePdfCanvasMetrics, calculatePdfRenderMetrics, getPdfOpenErrorMessage } from './pdfManager/pdfViewerUtils.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+const PDFJS_ASSET_BASE = `${import.meta.env.BASE_URL}pdfjs/`;
 const COLORS = ['#252522', '#7666D8', '#F0795D', '#E6B84A', '#6DAA8B', '#5E9BC8', '#B779A9', '#FFFFFF'];
 const DEFAULT_COLOR = '#7666D8';
 
@@ -250,37 +253,64 @@ function PageThumbnail({ document, pageNumber, active, onClick }) {
   }, []);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!document || (!near && !active) || !canvas) {
-      if (!near && !active && canvas) {
-        canvas.width = 0;
-        canvas.height = 0;
+    const visibleCanvas = canvasRef.current;
+    if (!document || (!near && !active) || !visibleCanvas) {
+      if (!near && !active && visibleCanvas) {
+        visibleCanvas.width = 0;
+        visibleCanvas.height = 0;
       }
       return undefined;
     }
+
     let task;
+    let scratchCanvas;
     let cancelled = false;
-    document.getPage(pageNumber).then((page) => {
-      if (cancelled || !canvasRef.current) return;
-      const baseViewport = page.getViewport({ scale: 1 });
-      const scale = Math.min(92 / baseViewport.width, 116 / baseViewport.height);
-      const viewport = page.getViewport({ scale });
-      const canvas = canvasRef.current;
-      const context = canvas.getContext('2d', { alpha: false });
-      const ratio = window.devicePixelRatio || 1;
-      canvas.width = Math.round(viewport.width * ratio);
-      canvas.height = Math.round(viewport.height * ratio);
-      canvas.style.width = `${viewport.width}px`;
-      canvas.style.height = `${viewport.height}px`;
-      task = page.render({
-        canvasContext: context,
-        viewport,
-        transform: ratio !== 1 ? [ratio, 0, 0, ratio, 0, 0] : undefined,
-      });
-      return task.promise;
-    }).catch((error) => {
-      if (error?.name !== 'RenderingCancelledException') console.warn('Could not render page preview', error);
-    });
+    const renderThumbnail = async () => {
+      try {
+        const page = await document.getPage(pageNumber);
+        if (cancelled || !canvasRef.current) return;
+        const baseViewport = page.getViewport({ scale: 1 });
+        const metrics = calculatePdfRenderMetrics({
+          pageWidth: baseViewport.width,
+          pageHeight: baseViewport.height,
+          containerWidth: 47,
+          containerHeight: 62,
+          horizontalPadding: 0,
+          verticalPadding: 0,
+          fitMode: 'page',
+          devicePixelRatio: window.devicePixelRatio || 1,
+        });
+        if (!metrics) return;
+        const viewport = page.getViewport({ scale: metrics.renderScale });
+        scratchCanvas = window.document.createElement('canvas');
+        scratchCanvas.width = metrics.pixelWidth;
+        scratchCanvas.height = metrics.pixelHeight;
+        const scratchContext = scratchCanvas.getContext('2d', { alpha: false });
+        if (!scratchContext) throw new Error('Canvas context unavailable.');
+        task = page.render({ canvasContext: scratchContext, viewport, background: 'rgb(255, 255, 255)' });
+        await task.promise;
+        if (cancelled) return;
+
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        canvas.width = scratchCanvas.width;
+        canvas.height = scratchCanvas.height;
+        canvas.style.width = `${metrics.cssWidth}px`;
+        canvas.style.height = `${metrics.cssHeight}px`;
+        const context = canvas.getContext('2d', { alpha: false });
+        if (!context) throw new Error('Canvas context unavailable.');
+        context.drawImage(scratchCanvas, 0, 0);
+      } catch (error) {
+        if (!cancelled && error?.name !== 'RenderingCancelledException') console.warn('Could not render page preview', error);
+      } finally {
+        if (scratchCanvas) {
+          scratchCanvas.width = 0;
+          scratchCanvas.height = 0;
+        }
+      }
+    };
+
+    void renderThumbnail();
     return () => {
       cancelled = true;
       task?.cancel();
@@ -315,10 +345,14 @@ function PdfPage({
 }) {
   const recordRef = useRef(null);
   const canvasRef = useRef(null);
-  const renderTaskRef = useRef(null);
   const [near, setNear] = useState(pageIndex === 0);
   const [pdfPage, setPdfPage] = useState(null);
   const [pageSize, setPageSize] = useState({ width: 612 * zoom / 100, height: 792 * zoom / 100 });
+  const [pageLoadError, setPageLoadError] = useState('');
+  const [pageLoadVersion, setPageLoadVersion] = useState(0);
+  const [renderError, setRenderError] = useState('');
+  const [renderVersion, setRenderVersion] = useState(0);
+  const visiblePageSize = pdfPage ? pdfPage.getViewport({ scale: zoom / 100 }) : pageSize;
 
   useEffect(() => {
     const node = recordRef.current;
@@ -337,14 +371,18 @@ function PdfPage({
   useEffect(() => {
     let cancelled = false;
     setPdfPage(null);
+    setPageLoadError('');
     if (!pdfDocument || !near) return () => { cancelled = true; };
     pdfDocument.getPage(pageIndex + 1).then((page) => {
       if (!cancelled) setPdfPage(page);
     }).catch((error) => {
-      if (!cancelled) console.warn(`Could not load page ${pageIndex + 1}`, error);
+      if (!cancelled) {
+        console.warn(`Could not load page ${pageIndex + 1}`, error);
+        setPageLoadError(getPdfOpenErrorMessage(error));
+      }
     });
     return () => { cancelled = true; };
-  }, [pdfDocument, pageIndex, near]);
+  }, [pdfDocument, pageIndex, near, pageLoadVersion]);
 
   useEffect(() => {
     if (!pdfPage) return;
@@ -362,45 +400,77 @@ function PdfPage({
         canvas.width = 0;
         canvas.height = 0;
       }
+      setRenderError('');
       return undefined;
     }
+
     let cancelled = false;
-    const viewport = pdfPage.getViewport({ scale: zoom / 100 });
-    const ratio = window.devicePixelRatio || 1;
-    const context = canvas.getContext('2d', { alpha: false });
-    canvas.width = Math.max(1, Math.round(viewport.width * ratio));
-    canvas.height = Math.max(1, Math.round(viewport.height * ratio));
-    canvas.style.width = `${viewport.width}px`;
-    canvas.style.height = `${viewport.height}px`;
-    const task = pdfPage.render({
-      canvasContext: context,
-      viewport,
-      transform: ratio !== 1 ? [ratio, 0, 0, ratio, 0, 0] : undefined,
-    });
-    renderTaskRef.current = task;
-    task.promise.catch((error) => {
-      if (!cancelled && error?.name !== 'RenderingCancelledException') console.warn(`Could not render page ${pageIndex + 1}`, error);
-    });
+    let task;
+    let scratchCanvas;
+    const renderPage = async () => {
+      setRenderError('');
+      try {
+        const pageViewport = pdfPage.getViewport({ scale: zoom / 100 });
+        const metrics = calculatePdfCanvasMetrics({
+          pageWidth: pageViewport.width,
+          pageHeight: pageViewport.height,
+          cssScale: 1,
+          devicePixelRatio: window.devicePixelRatio || 1,
+        });
+        if (!metrics) throw new Error('The page dimensions are invalid.');
+
+        const renderViewport = pdfPage.getViewport({ scale: (zoom / 100) * metrics.outputScale });
+        scratchCanvas = window.document.createElement('canvas');
+        scratchCanvas.width = metrics.pixelWidth;
+        scratchCanvas.height = metrics.pixelHeight;
+        const scratchContext = scratchCanvas.getContext('2d', { alpha: false });
+        if (!scratchContext) throw new Error('Your browser could not allocate a canvas for this page.');
+
+        task = pdfPage.render({ canvasContext: scratchContext, viewport: renderViewport, background: 'rgb(255, 255, 255)' });
+        await task.promise;
+        if (cancelled || !canvasRef.current) return;
+
+        const visibleCanvas = canvasRef.current;
+        visibleCanvas.width = scratchCanvas.width;
+        visibleCanvas.height = scratchCanvas.height;
+        visibleCanvas.style.width = `${pageViewport.width}px`;
+        visibleCanvas.style.height = `${pageViewport.height}px`;
+        const visibleContext = visibleCanvas.getContext('2d', { alpha: false });
+        if (!visibleContext) throw new Error('Your browser could not display this page.');
+        visibleContext.drawImage(scratchCanvas, 0, 0);
+      } catch (error) {
+        if (!cancelled && error?.name !== 'RenderingCancelledException') {
+          console.warn(`Could not render page ${pageIndex + 1}`, error);
+          setRenderError(`Page ${pageIndex + 1} could not be rendered. Try a different zoom level or retry the page.`);
+        }
+      } finally {
+        if (scratchCanvas) {
+          scratchCanvas.width = 0;
+          scratchCanvas.height = 0;
+        }
+      }
+    };
+
+    void renderPage();
     return () => {
       cancelled = true;
-      task.cancel();
-      if (renderTaskRef.current === task) renderTaskRef.current = null;
+      task?.cancel();
     };
-  }, [pdfPage, pageIndex, zoom, near]);
+  }, [pdfPage, pageIndex, zoom, near, renderVersion]);
 
   return (
     <div className={`document-page-record ${active ? 'active' : ''}`} data-page-index={pageIndex} ref={recordRef}>
-      <div className="document-page-caption" style={{ width: pageSize.width }}>
+      <div className="document-page-caption" style={{ width: visiblePageSize.width }}>
         <span>PAGE {String(pageIndex + 1).padStart(2, '0')}</span>
         <span>{active ? 'CURRENT PAGE' : 'PDF PAGE'}</span>
       </div>
-      <div className="pdf-page-shell" style={{ width: pageSize.width, height: pageSize.height }}>
-        {near && pdfPage ? <canvas ref={canvasRef} className="pdf-canvas" /> : <div className="pdf-page-placeholder" />}
+      <div className="pdf-page-shell" style={{ width: visiblePageSize.width, height: visiblePageSize.height }}>
+        {near && pdfPage ? <canvas ref={canvasRef} className="pdf-canvas" /> : near && pageLoadError ? <div className="pdf-page-render-error" role="alert"><AlertCircle size={20} /><span>{pageLoadError}</span><button type="button" className="page-render-retry" onClick={() => setPageLoadVersion((value) => value + 1)}>Retry page</button></div> : <div className="pdf-page-placeholder" />}
         {near && pdfPage && (
           <AnnotationLayer
             annotations={annotations}
             currentPage={pageIndex}
-            pageSize={pageSize}
+            pageSize={visiblePageSize}
             zoom={zoom}
             tool={tool}
             readOnly={readOnly}
@@ -413,6 +483,7 @@ function PdfPage({
             removeAnnotation={removeAnnotation}
           />
         )}
+        {near && pdfPage && renderError && <div className="pdf-page-render-error" role="alert"><AlertCircle size={20} /><span>{renderError}</span><button type="button" className="page-render-retry" onClick={() => setRenderVersion((value) => value + 1)}>Retry rendering</button></div>}
       </div>
     </div>
   );
@@ -968,6 +1039,11 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
   const propertyEditSnapshotRef = useRef(null);
   const editableRoleRef = useRef(canEditPdf);
 
+  useEffect(() => {
+    if (!pdfDocument) return undefined;
+    return () => { void pdfDocument.destroy().catch(() => {}); };
+  }, [pdfDocument]);
+
   const pageCount = pdfDocument?.numPages || 0;
   const pageSize = pageSizes[pageIndex] || { width: 612 * zoom / 100, height: 792 * zoom / 100 };
   const selectedAnnotation = annotations.find((item) => item.id === selectedId) || null;
@@ -1138,7 +1214,14 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
 
   const installPdf = async (bytes, nextName, nextPage = 0, preserveAnnotations = false) => {
     const cleanBytes = Uint8Array.from(bytes);
-    const proxy = await pdfjsLib.getDocument({ data: cleanBytes.slice() }).promise;
+    const proxy = await pdfjsLib.getDocument({
+      data: cleanBytes.slice(),
+      cMapUrl: `${PDFJS_ASSET_BASE}cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `${PDFJS_ASSET_BASE}standard_fonts/`,
+      useSystemFonts: true,
+      isEvalSupported: false,
+    }).promise;
     setPdfBytes(cleanBytes);
     if (!preserveAnnotations) {
       setOriginalPdfBytes(cleanBytes.slice());

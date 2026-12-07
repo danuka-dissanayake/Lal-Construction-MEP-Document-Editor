@@ -4,8 +4,11 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
+    "predev": "node scripts/prepare-pdfjs-assets.js",
     "dev": "vite --host 0.0.0.0",
+    "prebuild": "node scripts/prepare-pdfjs-assets.js",
     "build": "vite build",
+    "test": "node --test",
     "preview": "vite preview --host 0.0.0.0",
     "manager:dev": "wrangler dev --config cloudflare/wrangler.toml --port 8787",
     "manager:deploy": "wrangler deploy --config cloudflare/wrangler.toml",

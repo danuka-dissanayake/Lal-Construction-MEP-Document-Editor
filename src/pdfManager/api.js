@@ -4,7 +4,7 @@ const API_BASE = API_URL || '';
 export const PDF_MANAGER_API_CONFIGURED = Boolean(API_URL || import.meta.env.DEV);
 export const PDF_MANAGER_SESSION_KEY = 'lal-pdf-manager-session';
 
-export async function managerRequest(path, { method = 'GET', token = '', body, responseType = 'json' } = {}) {
+export async function managerRequest(path, { method = 'GET', token = '', body, responseType = 'json', signal } = {}) {
   if (!PDF_MANAGER_API_CONFIGURED) {
     const error = new Error('The document workspace is not available yet. Contact your site owner.');
     error.status = 503;
@@ -25,6 +25,7 @@ export async function managerRequest(path, { method = 'GET', token = '', body, r
     body: requestBody,
     cache: 'no-store',
     credentials: 'omit',
+    signal,
   });
 
   if (responseType === 'blob' && response.ok) return response.blob();

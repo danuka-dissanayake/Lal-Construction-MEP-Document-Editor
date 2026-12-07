@@ -16,6 +16,7 @@ import {
   LogOut,
   Menu,
   Plus,
+  RotateCw,
   Search,
   ShieldCheck,
   Trash2,
@@ -26,11 +27,13 @@ import {
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { managerRequest, PDF_MANAGER_API_CONFIGURED, PDF_MANAGER_SESSION_KEY } from './api.js';
+import { calculatePdfRenderMetrics, getPdfOpenErrorMessage } from './pdfViewerUtils.js';
 import './pdf-manager.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 const COMPANY_LOGO = '/assets/lal-construction-logo.jpeg';
+const PDFJS_ASSET_BASE = `${import.meta.env.BASE_URL}pdfjs/`;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
 export function PdfManagerApp() {
@@ -744,110 +747,241 @@ function AdminManagementPanel({ admins, loading, error, email, busy, issuedPassw
 
 function PdfViewer({ file, token, onClose }) {
   const canvasRef = useRef(null);
-  const [document, setDocument] = useState(null);
+  const bodyRef = useRef(null);
+  const passwordUpdateRef = useRef(null);
+  const renderSequenceRef = useRef(0);
+  const [pdfDocument, setPdfDocument] = useState(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [pageCount, setPageCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState('');
-  const [sizeVersion, setSizeVersion] = useState(0);
+  const [renderError, setRenderError] = useState('');
+  const [passwordChallenge, setPasswordChallenge] = useState(null);
+  const [bodySize, setBodySize] = useState({ width: 0, height: 0 });
+  const [fitMode, setFitMode] = useState('page');
+  const [rotation, setRotation] = useState(0);
+  const [loadVersion, setLoadVersion] = useState(0);
+  const [renderVersion, setRenderVersion] = useState(0);
 
   useEffect(() => {
     let active = true;
     let loadingTask;
-    let loadedDocument;
+    let blobUrl;
+    const controller = new AbortController();
+    passwordUpdateRef.current = null;
+    setLoading(true);
+    setError('');
+    setRenderError('');
+    setPasswordChallenge(null);
+    setPdfDocument(null);
+    setPageCount(0);
+    setPageNumber(1);
+    setRotation(0);
+
     const openPdf = async () => {
-      setLoading(true);
-      setError('');
       try {
-        const blob = await managerRequest(`/files/${file.id}/content`, { token, responseType: 'blob' });
+        const blob = await managerRequest(`/files/${file.id}/content`, {
+          token,
+          responseType: 'blob',
+          signal: controller.signal,
+        });
         if (!active) return;
-        const blobUrl = URL.createObjectURL(blob);
-        loadingTask = pdfjsLib.getDocument({ url: blobUrl });
-        loadedDocument = await loadingTask.promise;
-        if (!active) {
-          await loadedDocument.destroy();
-          URL.revokeObjectURL(blobUrl);
-          return;
-        }
-        setDocument({ pdf: loadedDocument, blobUrl });
-        setPageCount(loadedDocument.numPages);
-        setPageNumber(1);
+        if (!blob?.size) throw new Error('The stored PDF is empty. Re-upload the file and try again.');
+
+        blobUrl = URL.createObjectURL(blob);
+        loadingTask = pdfjsLib.getDocument({
+          url: blobUrl,
+          cMapUrl: `${PDFJS_ASSET_BASE}cmaps/`,
+          cMapPacked: true,
+          standardFontDataUrl: `${PDFJS_ASSET_BASE}standard_fonts/`,
+          useSystemFonts: true,
+          isEvalSupported: false,
+        });
+        loadingTask.onPassword = (updatePassword, reason) => {
+          if (!active) return;
+          passwordUpdateRef.current = updatePassword;
+          const wrongPassword = reason === pdfjsLib.PasswordResponses?.INCORRECT_PASSWORD;
+          setPasswordChallenge({
+            message: wrongPassword
+              ? 'That password did not unlock this PDF. Check it and try again.'
+              : 'This PDF is protected. Enter its password to continue.',
+          });
+        };
+
+        const loadedPdf = await loadingTask.promise;
+        if (!active) return;
+        setPdfDocument(loadedPdf);
+        setPageCount(loadedPdf.numPages);
       } catch (openError) {
-        if (active) setError(openError.message || 'This PDF could not be opened.');
+        if (active && openError?.name !== 'AbortError') {
+          setError(getPdfOpenErrorMessage(openError));
+        }
       } finally {
         if (active) setLoading(false);
       }
     };
+
     void openPdf();
     return () => {
       active = false;
-      if (loadedDocument) void loadedDocument.destroy();
-      else if (loadingTask) void loadingTask.destroy();
+      controller.abort();
+      passwordUpdateRef.current = null;
+      if (loadingTask) void loadingTask.destroy().catch(() => {});
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
     };
-  }, [file.id, token]);
+  }, [file.id, token, loadVersion]);
 
   useEffect(() => {
-    const node = canvasRef.current?.parentElement;
-    if (!node || typeof ResizeObserver === 'undefined') return undefined;
-    const observer = new ResizeObserver(() => setSizeVersion((value) => value + 1));
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [document]);
+    const body = bodyRef.current;
+    if (!body) return undefined;
+    let frame = 0;
+    const measure = () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        const nextSize = { width: body.clientWidth, height: body.clientHeight };
+        setBodySize((current) => current.width === nextSize.width && current.height === nextSize.height ? current : nextSize);
+      });
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(body);
+    window.addEventListener('resize', measure, { passive: true });
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
 
   useEffect(() => {
-    if (!document?.pdf || !canvasRef.current) return undefined;
+    if (!pdfDocument || !canvasRef.current || bodySize.width <= 0 || bodySize.height <= 0) return undefined;
     let active = true;
     let renderTask;
+    let scratchCanvas;
+    const renderId = renderSequenceRef.current + 1;
+    renderSequenceRef.current = renderId;
+    const isCurrentRender = () => active && renderSequenceRef.current === renderId;
+
     const renderPage = async () => {
       setRendering(true);
+      setRenderError('');
       try {
-        const page = await document.pdf.getPage(pageNumber);
-        if (!active) return;
-        const canvas = canvasRef.current;
-        const wrap = canvas?.parentElement;
-        if (!canvas || !wrap) return;
-        const baseViewport = page.getViewport({ scale: 1 });
-        const availableWidth = Math.max(260, wrap.clientWidth - 48);
-        const scale = Math.max(0.25, Math.min(1.5, availableWidth / baseViewport.width));
-        const deviceScale = Math.min(window.devicePixelRatio || 1, 2);
-        const viewport = page.getViewport({ scale: scale * deviceScale });
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        canvas.style.width = `${Math.floor(viewport.width / deviceScale)}px`;
-        canvas.style.height = `${Math.floor(viewport.height / deviceScale)}px`;
-        const context = canvas.getContext('2d');
-        renderTask = page.render({ canvasContext: context, viewport });
+        const page = await pdfDocument.getPage(pageNumber);
+        if (!isCurrentRender()) return;
+
+        const pageRotation = ((Number(page.rotate) || 0) + rotation) % 360;
+        const baseViewport = page.getViewport({ scale: 1, rotation: pageRotation });
+        const metrics = calculatePdfRenderMetrics({
+          pageWidth: baseViewport.width,
+          pageHeight: baseViewport.height,
+          containerWidth: bodySize.width,
+          containerHeight: bodySize.height,
+          fitMode,
+          devicePixelRatio: window.devicePixelRatio || 1,
+        });
+        if (!metrics) throw new Error('The PDF page does not have valid dimensions.');
+
+        const viewport = page.getViewport({ scale: metrics.renderScale, rotation: pageRotation });
+        scratchCanvas = window.document.createElement('canvas');
+        scratchCanvas.width = metrics.pixelWidth;
+        scratchCanvas.height = metrics.pixelHeight;
+        const scratchContext = scratchCanvas.getContext('2d', { alpha: false });
+        if (!scratchContext) throw new Error('Your browser could not allocate a canvas for this PDF page.');
+
+        renderTask = page.render({ canvasContext: scratchContext, viewport, background: 'rgb(255, 255, 255)' });
         await renderTask.promise;
-      } catch (renderError) {
-        if (active && renderError?.name !== 'RenderingCancelledException') setError('This page could not be displayed.');
+        if (!isCurrentRender()) return;
+
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        canvas.width = scratchCanvas.width;
+        canvas.height = scratchCanvas.height;
+        canvas.style.width = `${(viewport.width / metrics.outputScale).toFixed(2)}px`;
+        canvas.style.height = `${(viewport.height / metrics.outputScale).toFixed(2)}px`;
+        const context = canvas.getContext('2d', { alpha: false });
+        if (!context) throw new Error('Your browser could not display this PDF page.');
+        context.drawImage(scratchCanvas, 0, 0);
+      } catch (renderFailure) {
+        if (isCurrentRender() && renderFailure?.name !== 'RenderingCancelledException') {
+          setRenderError(renderFailure?.message || 'This page could not be displayed. Try rotating the page or changing the fit mode.');
+        }
       } finally {
-        if (active) setRendering(false);
+        if (scratchCanvas) {
+          scratchCanvas.width = 0;
+          scratchCanvas.height = 0;
+        }
+        if (isCurrentRender()) setRendering(false);
       }
     };
+
     void renderPage();
     return () => {
       active = false;
       renderTask?.cancel();
+      if (renderSequenceRef.current === renderId) renderSequenceRef.current += 1;
     };
-  }, [document, pageNumber, sizeVersion]);
-
-  useEffect(() => () => {
-    if (document?.blobUrl) URL.revokeObjectURL(document.blobUrl);
-  }, [document]);
+  }, [pdfDocument, pageNumber, bodySize, fitMode, rotation, renderVersion]);
 
   useEffect(() => {
-    const onKeyDown = (event) => { if (event.key === 'Escape') onClose(); };
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') onClose();
+      const focusedControl = event.target instanceof HTMLElement
+        && event.target.closest('input, textarea, select, [contenteditable="true"]');
+      if (focusedControl || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === 'ArrowLeft') setPageNumber((page) => Math.max(1, page - 1));
+      if (event.key === 'ArrowRight') setPageNumber((page) => Math.min(pageCount || page, page + 1));
+    };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, pageCount]);
+
+  const handlePdfPasswordSubmit = (event) => {
+    event.preventDefault();
+    const password = String(new FormData(event.currentTarget).get('pdfPassword') || '');
+    const updatePassword = passwordUpdateRef.current;
+    if (!password.length || !updatePassword) return;
+    passwordUpdateRef.current = null;
+    setPasswordChallenge(null);
+    updatePassword(password);
+  };
 
   return (
     <div className="manager-modal-backdrop manager-viewer-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="manager-viewer" role="dialog" aria-modal="true" aria-label={`PDF viewer: ${file.name}`}>
-        <header className="manager-viewer-header"><div className="manager-viewer-file"><span className="manager-file-icon"><FileText size={18} /></span><div><strong title={file.name}>{file.name}</strong><small>PDF document</small></div></div><div className="manager-viewer-controls"><button type="button" className="manager-secondary-button manager-page-control" onClick={() => setPageNumber((page) => Math.max(1, page - 1))} disabled={pageNumber <= 1 || loading}>Previous</button><span>Page {pageNumber} of {pageCount || '—'}</span><button type="button" className="manager-secondary-button manager-page-control" onClick={() => setPageNumber((page) => Math.min(pageCount, page + 1))} disabled={pageNumber >= pageCount || loading}>Next</button></div><button type="button" className="manager-modal-close" onClick={onClose} aria-label="Close PDF viewer"><X size={19} /></button></header>
-        <div className="manager-viewer-body">
-          {loading ? <div className="manager-empty-state"><LoaderCircle className="manager-spin" size={22} /><span>Opening PDF…</span></div> : error ? <div className="manager-empty-state"><AlertCircle size={22} /><span>{error}</span></div> : <div className="manager-viewer-canvas-wrap"><canvas ref={canvasRef} />{rendering && <span className="manager-rendering-indicator"><LoaderCircle className="manager-spin" size={14} />Rendering…</span>}</div>}
+        <header className="manager-viewer-header">
+          <div className="manager-viewer-file"><span className="manager-file-icon"><FileText size={18} /></span><div><strong title={file.name}>{file.name}</strong><small>PDF document</small></div></div>
+          <div className="manager-viewer-controls" aria-label="PDF controls">
+            <button type="button" className="manager-secondary-button manager-page-control manager-viewer-fit-control" onClick={() => setFitMode('page')} aria-pressed={fitMode === 'page'} disabled={!pdfDocument}>Fit page</button>
+            <button type="button" className="manager-secondary-button manager-page-control manager-viewer-fit-control" onClick={() => setFitMode('width')} aria-pressed={fitMode === 'width'} disabled={!pdfDocument}>Fit width</button>
+            <button type="button" className="manager-secondary-button manager-page-control manager-viewer-rotate-control" onClick={() => setRotation((value) => (value + 90) % 360)} aria-label="Rotate page clockwise" title="Rotate page clockwise" disabled={!pdfDocument}><RotateCw size={15} /></button>
+            <button type="button" className="manager-secondary-button manager-page-control" onClick={() => setPageNumber((page) => Math.max(1, page - 1))} disabled={pageNumber <= 1 || loading}>Previous</button>
+            <span className="manager-viewer-page-count" aria-live="polite">Page {pageNumber} of {pageCount || '—'}</span>
+            <button type="button" className="manager-secondary-button manager-page-control" onClick={() => setPageNumber((page) => Math.min(pageCount, page + 1))} disabled={pageNumber >= pageCount || loading}>Next</button>
+          </div>
+          <button type="button" className="manager-modal-close" onClick={onClose} aria-label="Close PDF viewer"><X size={19} /></button>
+        </header>
+        <div className="manager-viewer-body" ref={bodyRef}>
+          {passwordChallenge ? (
+            <form className="manager-pdf-password-prompt" onSubmit={handlePdfPasswordSubmit}>
+              <span className="manager-dialog-icon"><KeyRound size={20} /></span>
+              <strong>Protected PDF</strong>
+              <p>{passwordChallenge.message}</p>
+              <label className="manager-field"><span>PDF PASSWORD</span><input name="pdfPassword" type="password" autoComplete="off" autoFocus required /></label>
+              <button type="submit" className="manager-primary-button">Open PDF</button>
+            </form>
+          ) : loading ? (
+            <div className="manager-empty-state"><LoaderCircle className="manager-spin" size={22} /><span>Opening PDF…</span></div>
+          ) : error ? (
+            <div className="manager-empty-state manager-pdf-open-error"><AlertCircle size={22} /><span>{error}</span><button type="button" className="manager-secondary-button" onClick={() => setLoadVersion((value) => value + 1)}>Try again</button></div>
+          ) : (
+            <div className="manager-viewer-canvas-wrap">
+              <canvas ref={canvasRef} aria-label={`Page ${pageNumber} of ${pageCount}`} />
+              {rendering && <span className="manager-rendering-indicator"><LoaderCircle className="manager-spin" size={14} />Rendering…</span>}
+              {renderError && <div className="manager-pdf-render-error" role="alert"><AlertCircle size={18} /><span>{renderError}</span><button type="button" className="manager-secondary-button" onClick={() => setRenderVersion((value) => value + 1)}>Retry page</button></div>}
+            </div>
+          )}
         </div>
       </section>
     </div>

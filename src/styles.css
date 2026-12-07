@@ -169,6 +169,10 @@ button:disabled { cursor: not-allowed !important; opacity: .42; }
 .pdf-page-placeholder { position: absolute; inset: 0; background: linear-gradient(110deg, #fff 25%, #fbfaf7 38%, #fff 58%); background-size: 220% 100%; animation: page-shimmer 1.3s ease-in-out infinite; }
 @keyframes page-shimmer { to { background-position-x: -220%; } }
 .pdf-canvas { position: absolute; inset: 0; display: block; max-width: none; }
+.pdf-page-render-error { position: absolute; z-index: 4; inset: 18px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; border: 1px solid #eed8d8; border-radius: 10px; color: #8d4347; background: rgba(255,249,249,.97); font-size: 13px; line-height: 1.5; text-align: center; }
+.pdf-page-render-error > span { max-width: 420px; }
+.page-render-retry { min-height: 36px; padding: 0 12px; border: 1px solid #d8dce5; border-radius: 7px; color: #405877; background: #fff; font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.page-render-retry:hover { border-color: #b7c6d8; background: #f7faff; }
 .annotation-layer { position: absolute; inset: 0; z-index: 1; touch-action: none; user-select: none; }
 .annotation-item { position: absolute; touch-action: none; }
 .annotation-text { min-height: 20px; padding: 1px 2px 2px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.2; font-weight: 500; text-shadow: 0 0 .2px currentColor; }
