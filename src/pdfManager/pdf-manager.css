@@ -238,11 +238,14 @@
 .manager-viewer-page-count { min-width: 88px; text-align: center; }
 .manager-viewer-body { min-height: 0; flex: 1; overflow: auto; background: #e9edf2; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .manager-viewer-body .manager-empty-state { min-height: 100%; }
-.manager-viewer-canvas-wrap { position: relative; min-height: 100%; display: flex; align-items: flex-start; justify-content: center; padding: 22px 18px; }
-.manager-viewer-page-frame { position: relative; flex: 0 0 auto; margin: 0 auto; overflow: hidden; background: #fff; box-shadow: 0 4px 18px rgba(24,39,58,.16); }
+.manager-viewer-canvas-wrap { position: relative; width: max-content; min-width: 100%; min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 24px; padding: 22px 18px 36px; }
+.manager-viewer-page-record { width: max-content; flex: 0 0 auto; scroll-margin-top: 14px; }
+.manager-viewer-page-frame { position: relative; flex: 0 0 auto; overflow: hidden; background: #fff; box-shadow: 0 4px 18px rgba(24,39,58,.16); }
 .manager-viewer-page-frame canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; opacity: 0; pointer-events: none; }
 .manager-viewer-page-frame canvas.is-visible { opacity: 1; }
-.manager-rendering-indicator { position: sticky; right: 9px; bottom: 9px; align-self: flex-end; display: inline-flex; align-items: center; gap: 5px; margin: 0 -4px -4px auto; padding: 6px 8px; border-radius: 6px; color: #6f7d8c; background: rgba(255,255,255,.9); font-size: 8px; }
+.manager-viewer-page-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #8b97a5; background: linear-gradient(145deg, #fff 0%, #fbfcfe 100%); font-size: 11px; }
+.manager-viewer-page-placeholder.is-loading { background: #fff; }
+.manager-viewer-page-rendering { position: absolute; z-index: 1; right: 9px; bottom: 9px; display: inline-flex; align-items: center; gap: 6px; padding: 7px 9px; border: 1px solid rgba(220,226,233,.9); border-radius: 7px; color: #68788b; background: rgba(255,255,255,.94); box-shadow: 0 2px 8px rgba(24,39,58,.08); font-size: 10px; }
 .manager-pdf-password-prompt { width: min(100%, 390px); min-height: 100%; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 14px; margin: 0 auto; padding: 28px 20px; }
 .manager-pdf-password-prompt > .manager-dialog-icon { align-self: center; width: 46px; height: 46px; }
 .manager-pdf-password-prompt > strong { color: #34445a; font-size: 17px; text-align: center; }
@@ -525,7 +528,6 @@
 .manager-viewer-file small { font-size: 12px; }
 .manager-viewer-controls { gap: 10px; font-size: 13px; }
 .manager-page-control { min-height: 40px; padding: 0 12px; font-size: 12px; }
-.manager-rendering-indicator { gap: 7px; padding: 8px 10px; font-size: 11px; }
 
 @media (max-width: 1000px) {
   .pdf-manager-layout { grid-template-columns: 270px minmax(0, 1fr); }

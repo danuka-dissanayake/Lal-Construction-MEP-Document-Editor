@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -27,7 +27,8 @@ import {
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { managerRequest, PDF_MANAGER_API_CONFIGURED, PDF_MANAGER_SESSION_KEY } from './api.js';
-import { calculatePdfRenderMetrics, getPdfOpenErrorMessage } from './pdfViewerUtils.js';
+import { getPdfOpenErrorMessage } from './pdfViewerUtils.js';
+import { PdfManagerPage } from './PdfManagerPage.jsx';
 import './pdf-manager.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -746,41 +747,19 @@ function AdminManagementPanel({ admins, loading, error, email, busy, issuedPassw
 }
 
 function PdfViewer({ file, token, onClose }) {
-  const canvasRefs = useRef([null, null]);
   const bodyRef = useRef(null);
   const passwordUpdateRef = useRef(null);
-  const renderSequenceRef = useRef(0);
-  const activeRenderTaskRef = useRef(null);
-  const visibleCanvasIndexRef = useRef(0);
-  const displayedCanvasIndexRef = useRef(0);
-  const setFirstCanvasRef = useCallback((node) => { canvasRefs.current[0] = node; }, []);
-  const setSecondCanvasRef = useCallback((node) => { canvasRefs.current[1] = node; }, []);
+  const scrollFrameRef = useRef(0);
   const [pdfDocument, setPdfDocument] = useState(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [pageCount, setPageCount] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [rendering, setRendering] = useState(false);
   const [error, setError] = useState('');
-  const [renderError, setRenderError] = useState('');
   const [passwordChallenge, setPasswordChallenge] = useState(null);
   const [bodySize, setBodySize] = useState({ width: 0, height: 0 });
-  const [frameSize, setFrameSize] = useState(null);
-  const [visibleCanvasIndex, setVisibleCanvasIndex] = useState(0);
   const [fitMode, setFitMode] = useState('page');
-  const [rotation, setRotation] = useState(0);
+  const [pageRotations, setPageRotations] = useState({});
   const [loadVersion, setLoadVersion] = useState(0);
-  const [renderVersion, setRenderVersion] = useState(0);
-
-  useLayoutEffect(() => {
-    const previousIndex = displayedCanvasIndexRef.current;
-    if (previousIndex === visibleCanvasIndex) return;
-    const previousCanvas = canvasRefs.current[previousIndex];
-    if (previousCanvas) {
-      previousCanvas.width = 0;
-      previousCanvas.height = 0;
-    }
-    displayedCanvasIndexRef.current = visibleCanvasIndex;
-  }, [visibleCanvasIndex]);
 
   useEffect(() => {
     let active = true;
@@ -790,15 +769,12 @@ function PdfViewer({ file, token, onClose }) {
     passwordUpdateRef.current = null;
     setLoading(true);
     setError('');
-    setRenderError('');
     setPasswordChallenge(null);
     setPdfDocument(null);
     setPageCount(0);
     setPageNumber(1);
-    setFrameSize(null);
-    visibleCanvasIndexRef.current = 0;
-    setVisibleCanvasIndex(0);
-    setRotation(0);
+    setPageRotations({});
+    bodyRef.current?.scrollTo({ top: 0, left: 0, behavior: 'auto' });
 
     const openPdf = async () => {
       try {
@@ -871,85 +847,69 @@ function PdfViewer({ file, token, onClose }) {
     window.addEventListener('resize', measure, { passive: true });
     return () => {
       if (frame) window.cancelAnimationFrame(frame);
+      if (scrollFrameRef.current) window.cancelAnimationFrame(scrollFrameRef.current);
+      scrollFrameRef.current = 0;
       observer?.disconnect();
       window.removeEventListener('resize', measure);
     };
   }, []);
 
-  useEffect(() => {
-    if (!pdfDocument || !canvasRefs.current.some(Boolean) || bodySize.width <= 0 || bodySize.height <= 0) {
-      setRendering(false);
-      return undefined;
-    }
-    let active = true;
-    let renderTask;
-    const renderId = renderSequenceRef.current + 1;
-    renderSequenceRef.current = renderId;
-    const isCurrentRender = () => active && renderSequenceRef.current === renderId;
+  const goToPage = useCallback((requestedPage) => {
+    if (!pageCount) return;
+    const targetPage = Math.max(1, Math.min(pageCount, requestedPage));
+    setPageNumber(targetPage);
+    const body = bodyRef.current;
+    const target = body?.querySelector(`[data-page-number="${targetPage}"]`);
+    if (!body || !target) return;
+    const bodyBounds = body.getBoundingClientRect();
+    const pageBounds = target.getBoundingClientRect();
+    body.scrollTo({
+      top: body.scrollTop + pageBounds.top - bodyBounds.top - 14,
+      behavior: 'smooth',
+    });
+  }, [pageCount]);
 
-    const renderPage = async () => {
-      setRendering(true);
-      setRenderError('');
-      try {
-        // A canceled PDF.js task keeps its canvas busy until its promise settles.
-        const previousTask = activeRenderTaskRef.current;
-        if (previousTask) {
-          previousTask.cancel();
-          try { await previousTask.promise; } catch {}
-          if (activeRenderTaskRef.current === previousTask) activeRenderTaskRef.current = null;
+  const handleViewerScroll = useCallback(() => {
+    if (scrollFrameRef.current) return;
+    scrollFrameRef.current = window.requestAnimationFrame(() => {
+      scrollFrameRef.current = 0;
+      const body = bodyRef.current;
+      if (!body || !pageCount) return;
+      const bounds = body.getBoundingClientRect();
+      const anchor = bounds.top + Math.min(100, bounds.height * 0.18);
+      const records = body.querySelectorAll('[data-page-number]');
+      let low = 0;
+      let high = records.length - 1;
+      let targetPage = 1;
+      let containingPage = 0;
+      let previousPage = null;
+      let nextPage = null;
+      while (low <= high) {
+        const middle = Math.floor((low + high) / 2);
+        const record = records[middle];
+        const rect = record.getBoundingClientRect();
+        const number = Number(record.dataset.pageNumber);
+        if (anchor < rect.top) {
+          nextPage = { number, edge: rect.top };
+          high = middle - 1;
+        } else if (anchor > rect.bottom) {
+          previousPage = { number, edge: rect.bottom };
+          low = middle + 1;
+        } else {
+          containingPage = number;
+          break;
         }
-        if (!isCurrentRender()) return;
-
-        const page = await pdfDocument.getPage(pageNumber);
-        if (!isCurrentRender()) return;
-
-        const pageRotation = ((Number(page.rotate) || 0) + rotation) % 360;
-        const baseViewport = page.getViewport({ scale: 1, rotation: pageRotation });
-        const metrics = calculatePdfRenderMetrics({
-          pageWidth: baseViewport.width,
-          pageHeight: baseViewport.height,
-          containerWidth: bodySize.width,
-          containerHeight: bodySize.height,
-          fitMode,
-          devicePixelRatio: window.devicePixelRatio || 1,
-        });
-        if (!metrics) throw new Error('The PDF page does not have valid dimensions.');
-
-        const viewport = page.getViewport({ scale: metrics.renderScale, rotation: pageRotation });
-        const targetIndex = visibleCanvasIndexRef.current === 0 ? 1 : 0;
-        const canvas = canvasRefs.current[targetIndex];
-        if (!canvas) throw new Error('The PDF viewer could not allocate a display buffer.');
-        canvas.width = metrics.pixelWidth;
-        canvas.height = metrics.pixelHeight;
-        const context = canvas.getContext('2d', { alpha: false });
-        if (!context) throw new Error('Your browser could not allocate a canvas for this PDF page.');
-
-        renderTask = page.render({ canvasContext: context, viewport, background: 'rgb(255, 255, 255)' });
-        activeRenderTaskRef.current = renderTask;
-        await renderTask.promise;
-        if (activeRenderTaskRef.current === renderTask) activeRenderTaskRef.current = null;
-        if (!isCurrentRender()) return;
-
-        visibleCanvasIndexRef.current = targetIndex;
-        setVisibleCanvasIndex(targetIndex);
-        setFrameSize({ width: metrics.cssWidth, height: metrics.cssHeight });
-      } catch (renderFailure) {
-        if (renderTask && activeRenderTaskRef.current === renderTask) activeRenderTaskRef.current = null;
-        if (isCurrentRender() && renderFailure?.name !== 'RenderingCancelledException') {
-          setRenderError(renderFailure?.message || 'This page could not be displayed. Try rotating the page or changing the fit mode.');
-        }
-      } finally {
-        if (isCurrentRender()) setRendering(false);
       }
-    };
-
-    void renderPage();
-    return () => {
-      active = false;
-      renderTask?.cancel();
-      if (renderSequenceRef.current === renderId) renderSequenceRef.current += 1;
-    };
-  }, [pdfDocument, pageNumber, bodySize, fitMode, rotation, renderVersion]);
+      if (containingPage) targetPage = containingPage;
+      else if (previousPage && nextPage) {
+        targetPage = Math.abs(anchor - previousPage.edge) <= Math.abs(nextPage.edge - anchor)
+          ? previousPage.number
+          : nextPage.number;
+      } else if (previousPage) targetPage = previousPage.number;
+      else if (nextPage) targetPage = nextPage.number;
+      setPageNumber((current) => current === targetPage ? current : targetPage);
+    });
+  }, [pageCount]);
 
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -957,12 +917,12 @@ function PdfViewer({ file, token, onClose }) {
       const focusedControl = event.target instanceof HTMLElement
         && event.target.closest('input, textarea, select, [contenteditable="true"]');
       if (focusedControl || event.altKey || event.ctrlKey || event.metaKey) return;
-      if (event.key === 'ArrowLeft') setPageNumber((page) => Math.max(1, page - 1));
-      if (event.key === 'ArrowRight') setPageNumber((page) => Math.min(pageCount || page, page + 1));
+      if (event.key === 'ArrowLeft') goToPage(pageNumber - 1);
+      if (event.key === 'ArrowRight') goToPage(pageNumber + 1);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, pageCount]);
+  }, [onClose, pageCount, pageNumber, goToPage]);
 
   const handlePdfPasswordSubmit = (event) => {
     event.preventDefault();
@@ -974,6 +934,13 @@ function PdfViewer({ file, token, onClose }) {
     updatePassword(password);
   };
 
+  const rotateCurrentPage = () => {
+    setPageRotations((rotations) => ({
+      ...rotations,
+      [pageNumber]: ((rotations[pageNumber] || 0) + 90) % 360,
+    }));
+  };
+
   return (
     <div className="manager-modal-backdrop manager-viewer-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="manager-viewer" role="dialog" aria-modal="true" aria-label={`PDF viewer: ${file.name}`}>
@@ -982,14 +949,14 @@ function PdfViewer({ file, token, onClose }) {
           <div className="manager-viewer-controls" aria-label="PDF controls">
             <button type="button" className="manager-secondary-button manager-page-control manager-viewer-fit-control" onClick={() => setFitMode('page')} aria-pressed={fitMode === 'page'} disabled={!pdfDocument}>Fit page</button>
             <button type="button" className="manager-secondary-button manager-page-control manager-viewer-fit-control" onClick={() => setFitMode('width')} aria-pressed={fitMode === 'width'} disabled={!pdfDocument}>Fit width</button>
-            <button type="button" className="manager-secondary-button manager-page-control manager-viewer-rotate-control" onClick={() => setRotation((value) => (value + 90) % 360)} aria-label="Rotate page clockwise" title="Rotate page clockwise" disabled={!pdfDocument}><RotateCw size={15} /></button>
-            <button type="button" className="manager-secondary-button manager-page-control" onClick={() => setPageNumber((page) => Math.max(1, page - 1))} disabled={pageNumber <= 1 || loading}>Previous</button>
+            <button type="button" className="manager-secondary-button manager-page-control manager-viewer-rotate-control" onClick={rotateCurrentPage} aria-label="Rotate current page clockwise" title="Rotate current page clockwise" disabled={!pdfDocument}><RotateCw size={15} /></button>
+            <button type="button" className="manager-secondary-button manager-page-control" onClick={() => goToPage(pageNumber - 1)} disabled={pageNumber <= 1 || loading}>Previous</button>
             <span className="manager-viewer-page-count" aria-live="polite">Page {pageNumber} of {pageCount || '—'}</span>
-            <button type="button" className="manager-secondary-button manager-page-control" onClick={() => setPageNumber((page) => Math.min(pageCount, page + 1))} disabled={pageNumber >= pageCount || loading}>Next</button>
+            <button type="button" className="manager-secondary-button manager-page-control" onClick={() => goToPage(pageNumber + 1)} disabled={pageNumber >= pageCount || loading}>Next</button>
           </div>
           <button type="button" className="manager-modal-close" onClick={onClose} aria-label="Close PDF viewer"><X size={19} /></button>
         </header>
-        <div className="manager-viewer-body" ref={bodyRef}>
+        <div className="manager-viewer-body" ref={bodyRef} onScroll={pdfDocument ? handleViewerScroll : undefined}>
           {passwordChallenge ? (
             <form className="manager-pdf-password-prompt" onSubmit={handlePdfPasswordSubmit}>
               <span className="manager-dialog-icon"><KeyRound size={20} /></span>
@@ -1002,20 +969,26 @@ function PdfViewer({ file, token, onClose }) {
             <div className="manager-empty-state"><LoaderCircle className="manager-spin" size={22} /><span>Opening PDF…</span></div>
           ) : error ? (
             <div className="manager-empty-state manager-pdf-open-error"><AlertCircle size={22} /><span>{error}</span><button type="button" className="manager-secondary-button" onClick={() => setLoadVersion((value) => value + 1)}>Try again</button></div>
-          ) : (
+          ) : pdfDocument && pageCount ? (
             <div className="manager-viewer-canvas-wrap">
-              <div
-                className="manager-viewer-page-frame"
-                style={frameSize ? { width: `${frameSize.width}px`, height: `${frameSize.height}px` } : { width: 0, height: 0 }}
-                role="img"
-                aria-label={`Page ${pageNumber} of ${pageCount}`}
-              >
-                <canvas ref={setFirstCanvasRef} className={visibleCanvasIndex === 0 ? 'is-visible' : ''} aria-hidden="true" />
-                <canvas ref={setSecondCanvasRef} className={visibleCanvasIndex === 1 ? 'is-visible' : ''} aria-hidden="true" />
-              </div>
-              {rendering && <span className="manager-rendering-indicator"><LoaderCircle className="manager-spin" size={14} />Rendering…</span>}
-              {renderError && <div className="manager-pdf-render-error" role="alert"><AlertCircle size={18} /><span>{renderError}</span><button type="button" className="manager-secondary-button" onClick={() => setRenderVersion((value) => value + 1)}>Retry page</button></div>}
+              {Array.from({ length: pageCount }, (_, index) => {
+                const number = index + 1;
+                return (
+                  <PdfManagerPage
+                    key={`${file.id}-${number}`}
+                    pdfDocument={pdfDocument}
+                    pageNumber={number}
+                    bodyRef={bodyRef}
+                    bodySize={bodySize}
+                    fitMode={fitMode}
+                    rotation={pageRotations[number] || 0}
+                    active={pageNumber === number}
+                  />
+                );
+              })}
             </div>
+          ) : (
+            <div className="manager-empty-state"><span>This PDF has no pages to display.</span></div>
           )}
         </div>
       </section>
