@@ -263,6 +263,10 @@ button:disabled { cursor: not-allowed !important; opacity: .42; }
 .mini-delete { width: 27px; height: 27px; border-radius: 7px; color: #a69d99; }
 .mini-delete:hover { background: #fff0ed !important; color: #d06b5c !important; }
 .property-field { margin: 0 0 19px; }
+.stroke-default-card { margin: 0 0 17px; padding: 11px 10px 9px; border: 1px solid #e7e3f7; border-radius: 9px; background: #faf9ff; }
+.stroke-default-card .inspector-section-title { margin: 0 0 10px; color: #8578ce; }
+.stroke-default-card .slider-heading { margin-bottom: 9px; }
+.stroke-default-card .field-footnote { color: #9995b5; line-height: 1.4; }
 .font-formatting-section { margin: 0 0 18px; padding: 11px; border: 1px solid #ebe9e3; border-radius: 10px; background: #fbfaf8; }
 .font-formatting-section .inspector-section-title { margin: 0 0 11px; }
 .format-label { display: block; margin-bottom: 6px; color: #89877f; font-size: 9px; font-weight: 750; letter-spacing: .8px; }

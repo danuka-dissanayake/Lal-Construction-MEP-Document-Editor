@@ -746,10 +746,13 @@ function AdminManagementPanel({ admins, loading, error, email, busy, issuedPassw
 }
 
 function PdfViewer({ file, token, onClose }) {
-  const canvasRef = useRef(null);
+  const canvasRefs = useRef([null, null]);
   const bodyRef = useRef(null);
   const passwordUpdateRef = useRef(null);
   const renderSequenceRef = useRef(0);
+  const visibleCanvasIndexRef = useRef(0);
+  const setFirstCanvasRef = useCallback((node) => { canvasRefs.current[0] = node; }, []);
+  const setSecondCanvasRef = useCallback((node) => { canvasRefs.current[1] = node; }, []);
   const [pdfDocument, setPdfDocument] = useState(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [pageCount, setPageCount] = useState(0);
@@ -759,6 +762,8 @@ function PdfViewer({ file, token, onClose }) {
   const [renderError, setRenderError] = useState('');
   const [passwordChallenge, setPasswordChallenge] = useState(null);
   const [bodySize, setBodySize] = useState({ width: 0, height: 0 });
+  const [frameSize, setFrameSize] = useState(null);
+  const [visibleCanvasIndex, setVisibleCanvasIndex] = useState(0);
   const [fitMode, setFitMode] = useState('page');
   const [rotation, setRotation] = useState(0);
   const [loadVersion, setLoadVersion] = useState(0);
@@ -777,6 +782,9 @@ function PdfViewer({ file, token, onClose }) {
     setPdfDocument(null);
     setPageCount(0);
     setPageNumber(1);
+    setFrameSize(null);
+    visibleCanvasIndexRef.current = 0;
+    setVisibleCanvasIndex(0);
     setRotation(0);
 
     const openPdf = async () => {
@@ -856,10 +864,9 @@ function PdfViewer({ file, token, onClose }) {
   }, []);
 
   useEffect(() => {
-    if (!pdfDocument || !canvasRef.current || bodySize.width <= 0 || bodySize.height <= 0) return undefined;
+    if (!pdfDocument || !canvasRefs.current.some(Boolean) || bodySize.width <= 0 || bodySize.height <= 0) return undefined;
     let active = true;
     let renderTask;
-    let scratchCanvas;
     const renderId = renderSequenceRef.current + 1;
     renderSequenceRef.current = renderId;
     const isCurrentRender = () => active && renderSequenceRef.current === renderId;
@@ -884,34 +891,26 @@ function PdfViewer({ file, token, onClose }) {
         if (!metrics) throw new Error('The PDF page does not have valid dimensions.');
 
         const viewport = page.getViewport({ scale: metrics.renderScale, rotation: pageRotation });
-        scratchCanvas = window.document.createElement('canvas');
-        scratchCanvas.width = metrics.pixelWidth;
-        scratchCanvas.height = metrics.pixelHeight;
-        const scratchContext = scratchCanvas.getContext('2d', { alpha: false });
-        if (!scratchContext) throw new Error('Your browser could not allocate a canvas for this PDF page.');
+        const targetIndex = visibleCanvasIndexRef.current === 0 ? 1 : 0;
+        const canvas = canvasRefs.current[targetIndex];
+        if (!canvas) throw new Error('The PDF viewer could not allocate a display buffer.');
+        canvas.width = metrics.pixelWidth;
+        canvas.height = metrics.pixelHeight;
+        const context = canvas.getContext('2d', { alpha: false });
+        if (!context) throw new Error('Your browser could not allocate a canvas for this PDF page.');
 
-        renderTask = page.render({ canvasContext: scratchContext, viewport, background: 'rgb(255, 255, 255)' });
+        renderTask = page.render({ canvasContext: context, viewport, background: 'rgb(255, 255, 255)' });
         await renderTask.promise;
         if (!isCurrentRender()) return;
 
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        canvas.width = scratchCanvas.width;
-        canvas.height = scratchCanvas.height;
-        canvas.style.width = `${(viewport.width / metrics.outputScale).toFixed(2)}px`;
-        canvas.style.height = `${(viewport.height / metrics.outputScale).toFixed(2)}px`;
-        const context = canvas.getContext('2d', { alpha: false });
-        if (!context) throw new Error('Your browser could not display this PDF page.');
-        context.drawImage(scratchCanvas, 0, 0);
+        visibleCanvasIndexRef.current = targetIndex;
+        setVisibleCanvasIndex(targetIndex);
+        setFrameSize({ width: metrics.cssWidth, height: metrics.cssHeight });
       } catch (renderFailure) {
         if (isCurrentRender() && renderFailure?.name !== 'RenderingCancelledException') {
           setRenderError(renderFailure?.message || 'This page could not be displayed. Try rotating the page or changing the fit mode.');
         }
       } finally {
-        if (scratchCanvas) {
-          scratchCanvas.width = 0;
-          scratchCanvas.height = 0;
-        }
         if (isCurrentRender()) setRendering(false);
       }
     };
@@ -977,7 +976,15 @@ function PdfViewer({ file, token, onClose }) {
             <div className="manager-empty-state manager-pdf-open-error"><AlertCircle size={22} /><span>{error}</span><button type="button" className="manager-secondary-button" onClick={() => setLoadVersion((value) => value + 1)}>Try again</button></div>
           ) : (
             <div className="manager-viewer-canvas-wrap">
-              <canvas ref={canvasRef} aria-label={`Page ${pageNumber} of ${pageCount}`} />
+              <div
+                className="manager-viewer-page-frame"
+                style={frameSize ? { width: `${frameSize.width}px`, height: `${frameSize.height}px` } : { width: 0, height: 0 }}
+                role="img"
+                aria-label={`Page ${pageNumber} of ${pageCount}`}
+              >
+                <canvas ref={setFirstCanvasRef} className={visibleCanvasIndex === 0 ? 'is-visible' : ''} aria-hidden="true" />
+                <canvas ref={setSecondCanvasRef} className={visibleCanvasIndex === 1 ? 'is-visible' : ''} aria-hidden="true" />
+              </div>
               {rendering && <span className="manager-rendering-indicator"><LoaderCircle className="manager-spin" size={14} />Rendering…</span>}
               {renderError && <div className="manager-pdf-render-error" role="alert"><AlertCircle size={18} /><span>{renderError}</span><button type="button" className="manager-secondary-button" onClick={() => setRenderVersion((value) => value + 1)}>Retry page</button></div>}
             </div>

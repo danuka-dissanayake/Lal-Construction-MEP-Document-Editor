@@ -39,11 +39,14 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { degrees, PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { canDownloadEdited, canDownloadOriginal, canEdit, ROLE_LABELS } from './auth/roles.js';
 import { calculatePdfCanvasMetrics, calculatePdfRenderMetrics, getPdfOpenErrorMessage } from './pdfManager/pdfViewerUtils.js';
+import { getPdfTextRotation, getPdfUserUnit, mapNormalizedPointToPdf, mapNormalizedRectToPdf, mapViewportPointToPdf, mapViewportRectToPdf, toPdfUserUnits } from './pdfAnnotationGeometry.js';
+import { addPageLike } from './pdfPageGeometry.js';
+import { getStrokeWidth, getStrokeWidthKey, isStrokeWidthTool, normalizeStrokeWidth, readStrokeWidthPreferences, writeStrokeWidthPreferences } from './toolStylePreferences.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -201,7 +204,22 @@ function makeId() {
 }
 
 function drawWrappedText(page, text, options) {
-  const { font, size, color, x, y, maxWidth, lineHeight, opacity, align = 'left' } = options;
+  const {
+    font,
+    size,
+    color,
+    x,
+    y,
+    maxWidth,
+    lineHeight,
+    opacity,
+    viewport,
+    userUnit = 1,
+    baselineOffset = size,
+    align = 'left',
+  } = options;
+  const pdfSize = toPdfUserUnits(size, userUnit);
+  const displayWidth = (line) => font.widthOfTextAtSize(line, pdfSize) * userUnit;
   const normalized = String(text || '').split('\n').flatMap((line) => {
     const words = line.split(/\s+/).filter(Boolean);
     if (!words.length) return [''];
@@ -209,7 +227,7 @@ function drawWrappedText(page, text, options) {
     let current = '';
     words.forEach((word) => {
       const trial = current ? `${current} ${word}` : word;
-      if (current && font.widthOfTextAtSize(trial, size) > maxWidth) {
+      if (current && displayWidth(trial) > maxWidth) {
         lines.push(current);
         current = word;
       } else {
@@ -219,14 +237,17 @@ function drawWrappedText(page, text, options) {
     lines.push(current);
     return lines;
   });
+  const textRotation = degrees(getPdfTextRotation(viewport));
   normalized.forEach((line, index) => {
-    const lineWidth = font.widthOfTextAtSize(line, size);
+    const lineWidth = displayWidth(line);
     const lineX = align === 'center' ? x + Math.max(0, (maxWidth - lineWidth) / 2) : align === 'right' ? x + Math.max(0, maxWidth - lineWidth) : x;
+    const baseline = mapViewportPointToPdf(viewport, { x: lineX, y: y + baselineOffset + index * lineHeight });
     page.drawText(line, {
-      x: lineX,
-      y: y - index * lineHeight,
+      x: baseline.x,
+      y: baseline.y,
       font,
-      size,
+      size: pdfSize,
+      rotate: textRotation,
       color,
       opacity,
     });
@@ -335,6 +356,7 @@ function PdfPage({
   tool,
   readOnly,
   currentColor,
+  strokeWidthPreferences,
   selectedId,
   setSelectedId,
   addAnnotation,
@@ -475,6 +497,7 @@ function PdfPage({
             tool={tool}
             readOnly={readOnly}
             currentColor={currentColor}
+            strokeWidthPreferences={strokeWidthPreferences}
             selectedId={selectedId}
             setSelectedId={setSelectedId}
             addAnnotation={addAnnotation}
@@ -633,6 +656,7 @@ function AnnotationLayer({
   tool,
   readOnly,
   currentColor,
+  strokeWidthPreferences,
   selectedId,
   setSelectedId,
   addAnnotation,
@@ -745,6 +769,7 @@ function AnnotationLayer({
         start: point,
         current: point,
         points: [point],
+        strokeWidth: isStrokeWidthTool(tool) ? getStrokeWidth(tool, strokeWidthPreferences) : undefined,
       };
       draftRef.current = fresh;
       setDraft(fresh);
@@ -839,7 +864,7 @@ function AnnotationLayer({
         color: currentColor,
         size: 22,
         opacity: 0.34,
-        strokeWidth: type === 'pen' ? 3.2 : type === 'draw' ? 2.2 : 2.5,
+        strokeWidth: isStrokeWidthTool(type) ? (currentDraft.strokeWidth ?? getStrokeWidth(type, strokeWidthPreferences)) : 2.5,
       };
       addAnnotation(annotation);
       setSelectedId(annotation.id);
@@ -972,7 +997,7 @@ function AnnotationLayer({
 
       {draft && FREEHAND_TOOL_IDS.includes(draft.type) && (
         <svg className="drawing-draft" viewBox="0 0 1000 1000" preserveAspectRatio="none">
-          <path d={draftPath(draft.points)} fill="none" stroke={currentColor} strokeWidth={(draft.type === 'pen' ? 3.2 : 2.2) * zoom / 100} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" opacity={draft.type === 'draw' ? 0.78 : 1} />
+          <path d={draftPath(draft.points)} fill="none" stroke={currentColor} strokeWidth={(draft.strokeWidth ?? getStrokeWidth(draft.type, strokeWidthPreferences)) * zoom / 100} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" opacity={draft.type === 'draw' ? 0.78 : 1} />
         </svg>
       )}
       {draft && SHAPE_TOOL_IDS.includes(draft.type) && (
@@ -984,7 +1009,7 @@ function AnnotationLayer({
           h={Math.abs(draft.current.y - draft.start.y)}
           points={[draft.start, draft.current]}
           color={currentColor}
-          strokeWidth={2.5}
+          strokeWidth={draft.strokeWidth ?? getStrokeWidth(draft.type, strokeWidthPreferences)}
           zoom={zoom}
           pageWidth={pageSize.width}
           pageHeight={pageSize.height}
@@ -1023,6 +1048,7 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
   const [zoom, setZoom] = useState(82);
   const [tool, setTool] = useState('select');
   const [currentColor, setCurrentColor] = useState(DEFAULT_COLOR);
+  const [strokeWidthPreferences, setStrokeWidthPreferences] = useState(() => readStrokeWidthPreferences());
   const [annotations, setAnnotations] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [undoStack, setUndoStack] = useState([]);
@@ -1043,6 +1069,10 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
     if (!pdfDocument) return undefined;
     return () => { void pdfDocument.destroy().catch(() => {}); };
   }, [pdfDocument]);
+
+  useEffect(() => {
+    writeStrokeWidthPreferences(strokeWidthPreferences);
+  }, [strokeWidthPreferences]);
 
   const pageCount = pdfDocument?.numPages || 0;
   const pageSize = pageSizes[pageIndex] || { width: 612 * zoom / 100, height: 792 * zoom / 100 };
@@ -1171,9 +1201,19 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
     setDirty(true);
   };
 
+  const updateStrokeWidthPreference = (toolOrAnnotation, value) => {
+    const key = getStrokeWidthKey(toolOrAnnotation);
+    if (!key) return;
+    const width = normalizeStrokeWidth(value, getStrokeWidth(toolOrAnnotation, strokeWidthPreferences));
+    setStrokeWidthPreferences((preferences) => preferences[key] === width ? preferences : { ...preferences, [key]: width });
+  };
+
   const updateSelectedAnnotation = (patch) => {
     if (!canEditPdf || !selectedAnnotation) return;
     if (!propertyEditSnapshotRef.current) propertyEditSnapshotRef.current = annotations;
+    if (Object.hasOwn(patch, 'strokeWidth') && isStrokeWidthTool(selectedAnnotation)) {
+      updateStrokeWidthPreference(selectedAnnotation, patch.strokeWidth);
+    }
     updateAnnotation(selectedAnnotation.id, { ...patch, edited: true });
   };
 
@@ -1304,7 +1344,7 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
     setBusy(true);
     try {
       const document = await PDFDocument.load(pdfBytes.slice());
-      document.addPage([612, 792]);
+      addPageLike(document, pageIndex);
       const bytes = await document.save();
       const addedIndex = document.getPageCount() - 1;
       pendingPageScrollRef.current = addedIndex;
@@ -1404,6 +1444,16 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
       const monoItalic = await document.embedFont(StandardFonts.CourierOblique);
       const monoBoldItalic = await document.embedFont(StandardFonts.CourierBoldOblique);
       const signatureFont = serifItalic;
+      const annotationPageIndexes = [...new Set(annotations
+        .filter((annotation) => annotation.pageIndex >= 0 && annotation.pageIndex < document.getPageCount())
+        .map((annotation) => annotation.pageIndex))];
+      const pageCoordinateSystems = new Map(await Promise.all(annotationPageIndexes.map(async (pageIndex) => {
+        const displayPage = await pdfDocument.getPage(pageIndex + 1);
+        return [pageIndex, {
+          viewport: displayPage.getViewport({ scale: 1 }),
+          userUnit: getPdfUserUnit(displayPage),
+        }];
+      })));
       const chooseFont = (annotation) => {
         if (annotation.type === 'signature') return signatureFont;
         const family = String(annotation.fontFamily || '').toLowerCase();
@@ -1417,30 +1467,33 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
       annotations.forEach((annotation) => {
         if (annotation.pageIndex < 0 || annotation.pageIndex >= document.getPageCount()) return;
         const page = document.getPage(annotation.pageIndex);
-        const width = page.getWidth();
-        const height = page.getHeight();
-        const x = annotation.x * width;
-        const top = annotation.y * height;
-        const boxWidth = annotation.w * width;
-        const boxHeight = annotation.h * height;
+        const coordinateSystem = pageCoordinateSystems.get(annotation.pageIndex);
+        if (!coordinateSystem) return;
+        const { viewport, userUnit } = coordinateSystem;
+        const displayRect = {
+          x: annotation.x * viewport.width,
+          y: annotation.y * viewport.height,
+          width: annotation.w * viewport.width,
+          height: annotation.h * viewport.height,
+        };
+        const pdfRect = mapNormalizedRectToPdf(viewport, {
+          x: annotation.x,
+          y: annotation.y,
+          width: annotation.w,
+          height: annotation.h,
+        });
         const color = colorToRgb(annotation.color || DEFAULT_COLOR);
 
         if (annotation.type === 'whiteout') {
           page.drawRectangle({
-            x,
-            y: height - top - boxHeight,
-            width: boxWidth,
-            height: boxHeight,
+            ...pdfRect,
             color: colorToRgb('#FFFFFF'),
           });
           return;
         }
         if (annotation.type === 'highlight') {
           page.drawRectangle({
-            x,
-            y: height - top - boxHeight,
-            width: boxWidth,
-            height: boxHeight,
+            ...pdfRect,
             color,
             opacity: annotation.opacity ?? 0.34,
           });
@@ -1448,16 +1501,15 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
         }
         if (annotation.type === 'shape') {
           const shapeType = annotation.shapeType || 'rectangle';
-          const strokeWidth = annotation.strokeWidth || 2.5;
-          const bottom = height - top - boxHeight;
+          const strokeWidth = toPdfUserUnits(annotation.strokeWidth || 2.5, userUnit);
           if (shapeType === 'line' || shapeType === 'arrow') {
             const [first = { x: annotation.x, y: annotation.y }, second = { x: annotation.x + annotation.w, y: annotation.y + annotation.h }] = annotation.points || [];
-            const start = { x: first.x * width, y: height - first.y * height };
-            const end = { x: second.x * width, y: height - second.y * height };
+            const start = mapNormalizedPointToPdf(viewport, first);
+            const end = mapNormalizedPointToPdf(viewport, second);
             page.drawLine({ start, end, thickness: strokeWidth, color, lineCap: 'Round' });
             if (shapeType === 'arrow') {
               const angle = Math.atan2(end.y - start.y, end.x - start.x);
-              const headLength = Math.max(7, strokeWidth * 4);
+              const headLength = toPdfUserUnits(Math.max(7, (annotation.strokeWidth || 2.5) * 4), userUnit);
               [-1, 1].forEach((side) => {
                 const sideAngle = angle + Math.PI + side * Math.PI / 6;
                 page.drawLine({
@@ -1472,21 +1524,20 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
             return;
           }
           if (shapeType === 'circle' || shapeType === 'oval' || shapeType === 'square') {
-            let shapeX = x;
-            let shapeY = bottom;
-            let shapeWidth = boxWidth;
-            let shapeHeight = boxHeight;
+            let shapeRect = pdfRect;
             if (shapeType === 'circle' || shapeType === 'square') {
-              const size = Math.min(boxWidth, boxHeight);
-              shapeX += (boxWidth - size) / 2;
-              shapeY += (boxHeight - size) / 2;
-              shapeWidth = size;
-              shapeHeight = size;
+              const displaySize = Math.min(displayRect.width, displayRect.height);
+              shapeRect = mapViewportRectToPdf(viewport, {
+                x: displayRect.x + (displayRect.width - displaySize) / 2,
+                y: displayRect.y + (displayRect.height - displaySize) / 2,
+                width: displaySize,
+                height: displaySize,
+              });
             }
             if (shapeType === 'square') {
-              page.drawRectangle({ x: shapeX, y: shapeY, width: shapeWidth, height: shapeHeight, borderColor: color, borderWidth: strokeWidth });
+              page.drawRectangle({ ...shapeRect, borderColor: color, borderWidth: strokeWidth });
             } else {
-              page.drawEllipse({ x: shapeX, y: shapeY, width: shapeWidth, height: shapeHeight, borderColor: color, borderWidth: strokeWidth });
+              page.drawEllipse({ ...shapeRect, borderColor: color, borderWidth: strokeWidth });
             }
             return;
           }
@@ -1495,27 +1546,25 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
             vertices.forEach((vertex, index) => {
               const next = vertices[(index + 1) % vertices.length];
               page.drawLine({
-                start: { x: vertex.x * width, y: height - vertex.y * height },
-                end: { x: next.x * width, y: height - next.y * height },
+                start: mapNormalizedPointToPdf(viewport, vertex),
+                end: mapNormalizedPointToPdf(viewport, next),
                 thickness: strokeWidth,
                 color,
                 lineCap: 'Round',
               });
             });
           } else {
-            page.drawRectangle({ x, y: bottom, width: boxWidth, height: boxHeight, borderColor: color, borderWidth: strokeWidth });
+            page.drawRectangle({ ...pdfRect, borderColor: color, borderWidth: strokeWidth });
           }
           return;
         }
         if (FREEHAND_TOOL_IDS.includes(annotation.type)) {
           const points = annotation.points || [];
           for (let index = 1; index < points.length; index += 1) {
-            const start = points[index - 1];
-            const end = points[index];
             page.drawLine({
-              start: { x: start.x * width, y: height - start.y * height },
-              end: { x: end.x * width, y: height - end.y * height },
-              thickness: annotation.strokeWidth || 2.5,
+              start: mapNormalizedPointToPdf(viewport, points[index - 1]),
+              end: mapNormalizedPointToPdf(viewport, points[index]),
+              thickness: toPdfUserUnits(annotation.strokeWidth || 2.5, userUnit),
               color,
               opacity: annotation.type === 'draw' ? 0.78 : 1,
               lineCap: 'Round',
@@ -1525,18 +1574,18 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
         }
         if (annotation.type === 'note') {
           page.drawRectangle({
-            x,
-            y: height - top - boxHeight,
-            width: boxWidth,
-            height: boxHeight,
+            ...pdfRect,
             color: colorToRgb('#FFF5D7'),
             borderColor: color,
-            borderWidth: 1.1,
+            borderWidth: toPdfUserUnits(1.1, userUnit),
           });
           drawWrappedText(page, annotation.text || '', {
-            x: x + 9,
-            y: height - top - 14,
-            maxWidth: Math.max(20, boxWidth - 18),
+            viewport,
+            userUnit,
+            x: displayRect.x + 9,
+            y: displayRect.y,
+            baselineOffset: 14,
+            maxWidth: Math.max(20, displayRect.width - 18),
             font: regular,
             size: 10,
             lineHeight: 12,
@@ -1547,9 +1596,11 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
         const size = annotation.size || 22;
         const font = chooseFont(annotation);
         drawWrappedText(page, annotation.text || '', {
-          x,
-          y: height - top - size,
-          maxWidth: Math.max(size, boxWidth),
+          viewport,
+          userUnit,
+          x: displayRect.x,
+          y: displayRect.y,
+          maxWidth: Math.max(size, displayRect.width),
           font,
           size,
           lineHeight: size * 1.2,
@@ -1839,6 +1890,7 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
                       tool={tool}
                       readOnly={!canEditPdf}
                       currentColor={currentColor}
+                      strokeWidthPreferences={strokeWidthPreferences}
                       selectedId={selectedId}
                       setSelectedId={setSelectedId}
                       addAnnotation={addAnnotation}
@@ -1891,7 +1943,16 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
 
         <aside className={`inspector-sidebar ${inspectorOpen ? 'inspector-open' : ''}`}>
           <div className="inspector-scroll">
-            <div className="inspector-header"><div><span className="inspector-kicker">WORKSPACE</span><h2>{selectedAnnotation ? 'Properties' : 'Page details'}</h2></div><button type="button" className="close-inspector" onClick={() => setInspectorOpen(false)} aria-label="Close properties"><X size={16} /></button></div>
+            <div className="inspector-header"><div><span className="inspector-kicker">WORKSPACE</span><h2>{selectedAnnotation ? 'Properties' : isStrokeWidthTool(tool) ? 'Tool settings' : 'Page details'}</h2></div><button type="button" className="close-inspector" onClick={() => setInspectorOpen(false)} aria-label="Close properties"><X size={16} /></button></div>
+
+            {canEditPdf && isStrokeWidthTool(tool) && (
+              <div className="stroke-default-card">
+                <div className="inspector-section-title">TOOL DEFAULT</div>
+                <div className="slider-heading"><label htmlFor="tool-stroke-width">NEW {activeTool.label.toUpperCase()} WIDTH</label><span>{getStrokeWidth(tool, strokeWidthPreferences)} px</span></div>
+                <input id="tool-stroke-width" className="range-input" type="range" min="1" max="8" step="0.5" value={getStrokeWidth(tool, strokeWidthPreferences)} onChange={(event) => updateStrokeWidthPreference(tool, Number(event.target.value))} aria-label={`Default ${activeTool.label.toLowerCase()} stroke width`} />
+                <span className="field-footnote">Used for new {activeTool.label.toLowerCase()} marks and saved in this browser.</span>
+              </div>
+            )}
 
             {canEditPdf && selectedAnnotation ? (
               <>
