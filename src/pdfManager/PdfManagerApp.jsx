@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -750,7 +750,9 @@ function PdfViewer({ file, token, onClose }) {
   const bodyRef = useRef(null);
   const passwordUpdateRef = useRef(null);
   const renderSequenceRef = useRef(0);
+  const activeRenderTaskRef = useRef(null);
   const visibleCanvasIndexRef = useRef(0);
+  const displayedCanvasIndexRef = useRef(0);
   const setFirstCanvasRef = useCallback((node) => { canvasRefs.current[0] = node; }, []);
   const setSecondCanvasRef = useCallback((node) => { canvasRefs.current[1] = node; }, []);
   const [pdfDocument, setPdfDocument] = useState(null);
@@ -768,6 +770,17 @@ function PdfViewer({ file, token, onClose }) {
   const [rotation, setRotation] = useState(0);
   const [loadVersion, setLoadVersion] = useState(0);
   const [renderVersion, setRenderVersion] = useState(0);
+
+  useLayoutEffect(() => {
+    const previousIndex = displayedCanvasIndexRef.current;
+    if (previousIndex === visibleCanvasIndex) return;
+    const previousCanvas = canvasRefs.current[previousIndex];
+    if (previousCanvas) {
+      previousCanvas.width = 0;
+      previousCanvas.height = 0;
+    }
+    displayedCanvasIndexRef.current = visibleCanvasIndex;
+  }, [visibleCanvasIndex]);
 
   useEffect(() => {
     let active = true;
@@ -864,7 +877,10 @@ function PdfViewer({ file, token, onClose }) {
   }, []);
 
   useEffect(() => {
-    if (!pdfDocument || !canvasRefs.current.some(Boolean) || bodySize.width <= 0 || bodySize.height <= 0) return undefined;
+    if (!pdfDocument || !canvasRefs.current.some(Boolean) || bodySize.width <= 0 || bodySize.height <= 0) {
+      setRendering(false);
+      return undefined;
+    }
     let active = true;
     let renderTask;
     const renderId = renderSequenceRef.current + 1;
@@ -875,6 +891,15 @@ function PdfViewer({ file, token, onClose }) {
       setRendering(true);
       setRenderError('');
       try {
+        // A canceled PDF.js task keeps its canvas busy until its promise settles.
+        const previousTask = activeRenderTaskRef.current;
+        if (previousTask) {
+          previousTask.cancel();
+          try { await previousTask.promise; } catch {}
+          if (activeRenderTaskRef.current === previousTask) activeRenderTaskRef.current = null;
+        }
+        if (!isCurrentRender()) return;
+
         const page = await pdfDocument.getPage(pageNumber);
         if (!isCurrentRender()) return;
 
@@ -900,13 +925,16 @@ function PdfViewer({ file, token, onClose }) {
         if (!context) throw new Error('Your browser could not allocate a canvas for this PDF page.');
 
         renderTask = page.render({ canvasContext: context, viewport, background: 'rgb(255, 255, 255)' });
+        activeRenderTaskRef.current = renderTask;
         await renderTask.promise;
+        if (activeRenderTaskRef.current === renderTask) activeRenderTaskRef.current = null;
         if (!isCurrentRender()) return;
 
         visibleCanvasIndexRef.current = targetIndex;
         setVisibleCanvasIndex(targetIndex);
         setFrameSize({ width: metrics.cssWidth, height: metrics.cssHeight });
       } catch (renderFailure) {
+        if (renderTask && activeRenderTaskRef.current === renderTask) activeRenderTaskRef.current = null;
         if (isCurrentRender() && renderFailure?.name !== 'RenderingCancelledException') {
           setRenderError(renderFailure?.message || 'This page could not be displayed. Try rotating the page or changing the fit mode.');
         }
