@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -26,6 +26,8 @@ import {
   Pencil,
   Plus,
   Redo2,
+  RotateCcw,
+  RotateCw,
   ShieldCheck,
   Square,
   Star,
@@ -44,8 +46,9 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { canDownloadEdited, canDownloadOriginal, canEdit, ROLE_LABELS } from './auth/roles.js';
 import { calculatePdfCanvasMetrics, calculatePdfRenderMetrics, getPdfOpenErrorMessage } from './pdfManager/pdfViewerUtils.js';
-import { getPdfTextRotation, getPdfUserUnit, mapNormalizedPointToPdf, mapNormalizedRectToPdf, mapViewportPointToPdf, mapViewportRectToPdf, toPdfUserUnits } from './pdfAnnotationGeometry.js';
+import { getPdfTextRotation, getPdfUserUnit, mapNormalizedPointToPdf, mapNormalizedRectToPdf, mapViewportPointToPdf, mapViewportRectToPdf, normalizePageRotation, toPdfUserUnits, transformAnnotationBetweenViewports } from './pdfAnnotationGeometry.js';
 import { addPageLike } from './pdfPageGeometry.js';
+import { clampEditorZoom, getPinchDistance, MAX_EDITOR_ZOOM, MIN_EDITOR_ZOOM, zoomEditorFromWheel } from './zoomUtils.js';
 import { getStrokeWidth, getStrokeWidthKey, isStrokeWidthTool, normalizeStrokeWidth, readStrokeWidthPreferences, writeStrokeWidthPreferences } from './toolStylePreferences.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -56,6 +59,7 @@ const DEFAULT_COLOR = '#7666D8';
 
 const SHAPE_TOOL_IDS = ['shape', 'square', 'circle', 'oval', 'line', 'arrow', 'triangle', 'diamond', 'pentagon', 'hexagon', 'star'];
 const FREEHAND_TOOL_IDS = ['draw', 'pen'];
+const POLYGON_TOOL_IDS = ['triangle', 'diamond', 'pentagon', 'hexagon', 'star'];
 const SHAPE_LABELS = {
   shape: 'Rectangle',
   square: 'Square',
@@ -171,7 +175,8 @@ function ShapeSvg({ shapeType, x, y, w, h, points = [], color, strokeWidth = 2.5
   } else if (shapeType === 'oval') {
     geometry = <ellipse {...geometryProps} cx={left + width / 2} cy={top + height / 2} rx={width / 2} ry={height / 2} />;
   } else if (shapeType === 'triangle' || shapeType === 'diamond' || shapeType === 'pentagon' || shapeType === 'hexagon' || shapeType === 'star') {
-    const vertices = polygonVertices(shapeType, x, y, w, h).map((point) => `${point.x * 1000},${point.y * 1000}`).join(' ');
+    const shapeVertices = points.length > 2 ? points : polygonVertices(shapeType, x, y, w, h);
+    const vertices = shapeVertices.map((point) => `${point.x * 1000},${point.y * 1000}`).join(' ');
     geometry = <polygon {...geometryProps} points={vertices} />;
   } else {
     geometry = <rect {...geometryProps} x={left} y={top} width={width} height={height} />;
@@ -254,7 +259,7 @@ function drawWrappedText(page, text, options) {
   });
 }
 
-function PageThumbnail({ document, pageNumber, active, onClick }) {
+function PageThumbnail({ document, pageNumber, rotation = 0, active, onClick }) {
   const buttonRef = useRef(null);
   const canvasRef = useRef(null);
   const [near, setNear] = useState(pageNumber <= 4);
@@ -290,7 +295,8 @@ function PageThumbnail({ document, pageNumber, active, onClick }) {
       try {
         const page = await document.getPage(pageNumber);
         if (cancelled || !canvasRef.current) return;
-        const baseViewport = page.getViewport({ scale: 1 });
+        const pageRotation = normalizePageRotation((Number(page.rotate) || 0) + rotation);
+        const baseViewport = page.getViewport({ scale: 1, rotation: pageRotation });
         const metrics = calculatePdfRenderMetrics({
           pageWidth: baseViewport.width,
           pageHeight: baseViewport.height,
@@ -302,7 +308,7 @@ function PageThumbnail({ document, pageNumber, active, onClick }) {
           devicePixelRatio: window.devicePixelRatio || 1,
         });
         if (!metrics) return;
-        const viewport = page.getViewport({ scale: metrics.renderScale });
+        const viewport = page.getViewport({ scale: metrics.renderScale, rotation: pageRotation });
         scratchCanvas = window.document.createElement('canvas');
         scratchCanvas.width = metrics.pixelWidth;
         scratchCanvas.height = metrics.pixelHeight;
@@ -336,7 +342,7 @@ function PageThumbnail({ document, pageNumber, active, onClick }) {
       cancelled = true;
       task?.cancel();
     };
-  }, [document, pageNumber, near, active]);
+  }, [document, pageNumber, rotation, near, active]);
 
   return (
     <button ref={buttonRef} className={`page-thumb ${active ? 'active' : ''}`} onClick={onClick} type="button" aria-label={`Go to page ${pageNumber}`}>
@@ -351,6 +357,9 @@ function PdfPage({
   pageIndex,
   pageStageRef,
   zoom,
+  rotation,
+  pinchActive,
+  pinchActiveRef,
   active,
   annotations,
   tool,
@@ -366,15 +375,62 @@ function PdfPage({
   onPageSize,
 }) {
   const recordRef = useRef(null);
-  const canvasRef = useRef(null);
+  const canvasRefs = useRef([null, null]);
+  const activeRenderTaskRef = useRef(null);
+  const visibleCanvasIndexRef = useRef(0);
+  const displayedCanvasIndexRef = useRef(0);
+  const setFirstCanvasRef = useCallback((node) => { canvasRefs.current[0] = node; }, []);
+  const setSecondCanvasRef = useCallback((node) => { canvasRefs.current[1] = node; }, []);
+  const [visibleCanvasIndex, setVisibleCanvasIndex] = useState(0);
+  const [hasRenderedPage, setHasRenderedPage] = useState(false);
   const [near, setNear] = useState(pageIndex === 0);
   const [pdfPage, setPdfPage] = useState(null);
-  const [pageSize, setPageSize] = useState({ width: 612 * zoom / 100, height: 792 * zoom / 100 });
+  const [basePageSize, setBasePageSize] = useState({ width: 612, height: 792 });
+  const [renderZoom, setRenderZoom] = useState(zoom);
+  const previousPdfDocumentRef = useRef(pdfDocument);
+  const renderZoomDocumentRef = useRef(pdfDocument);
   const [pageLoadError, setPageLoadError] = useState('');
   const [pageLoadVersion, setPageLoadVersion] = useState(0);
   const [renderError, setRenderError] = useState('');
   const [renderVersion, setRenderVersion] = useState(0);
-  const visiblePageSize = pdfPage ? pdfPage.getViewport({ scale: zoom / 100 }) : pageSize;
+  const effectiveRotation = normalizePageRotation((Number(pdfPage?.rotate) || 0) + rotation);
+  const visiblePageSize = pdfPage
+    ? pdfPage.getViewport({ scale: zoom / 100, rotation: effectiveRotation })
+    : { width: basePageSize.width * zoom / 100, height: basePageSize.height * zoom / 100 };
+
+  useEffect(() => {
+    const documentChanged = renderZoomDocumentRef.current !== pdfDocument;
+    if (documentChanged) {
+      renderZoomDocumentRef.current = pdfDocument;
+      setRenderZoom(zoom);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setRenderZoom(zoom), 125);
+    return () => window.clearTimeout(timer);
+  }, [zoom, pdfDocument]);
+
+  useLayoutEffect(() => {
+    if (previousPdfDocumentRef.current === pdfDocument) return;
+    previousPdfDocumentRef.current = pdfDocument;
+    setBasePageSize({ width: 612, height: 792 });
+  }, [pdfDocument]);
+
+  useLayoutEffect(() => {
+    visibleCanvasIndexRef.current = 0;
+    setVisibleCanvasIndex(0);
+    setHasRenderedPage(false);
+  }, [pdfDocument, pageIndex, near]);
+
+  useLayoutEffect(() => {
+    const previousIndex = displayedCanvasIndexRef.current;
+    if (previousIndex === visibleCanvasIndex) return;
+    const previousCanvas = canvasRefs.current[previousIndex];
+    if (previousCanvas) {
+      previousCanvas.width = 0;
+      previousCanvas.height = 0;
+    }
+    displayedCanvasIndexRef.current = visibleCanvasIndex;
+  }, [visibleCanvasIndex]);
 
   useEffect(() => {
     const node = recordRef.current;
@@ -390,7 +446,7 @@ function PdfPage({
     return () => observer.disconnect();
   }, [pageStageRef]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let cancelled = false;
     setPdfPage(null);
     setPageLoadError('');
@@ -408,31 +464,32 @@ function PdfPage({
 
   useEffect(() => {
     if (!pdfPage) return;
-    const viewport = pdfPage.getViewport({ scale: zoom / 100 });
-    const size = { width: viewport.width, height: viewport.height };
-    setPageSize(size);
-    onPageSize(pageIndex, size);
-  }, [pdfPage, pageIndex, zoom, onPageSize]);
+    const viewport = pdfPage.getViewport({ scale: 1, rotation: effectiveRotation });
+    const baseSize = { width: viewport.width, height: viewport.height };
+    setBasePageSize((current) => (Math.abs(current.width - baseSize.width) < 0.01 && Math.abs(current.height - baseSize.height) < 0.01 ? current : baseSize));
+    onPageSize(pageIndex, { width: baseSize.width * zoom / 100, height: baseSize.height * zoom / 100 });
+  }, [pdfPage, pageIndex, zoom, effectiveRotation, onPageSize]);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return undefined;
-    if (!pdfPage || !near) {
-      if (!near) {
-        canvas.width = 0;
-        canvas.height = 0;
-      }
+    if (!pdfPage || !near || Math.abs(renderZoom - zoom) >= 0.01) {
       setRenderError('');
       return undefined;
     }
 
     let cancelled = false;
     let task;
-    let scratchCanvas;
+    let targetIndex = -1;
     const renderPage = async () => {
       setRenderError('');
       try {
-        const pageViewport = pdfPage.getViewport({ scale: zoom / 100 });
+        const previousTask = activeRenderTaskRef.current;
+        if (previousTask) {
+          previousTask.cancel();
+          try { await previousTask.promise; } catch {}
+        }
+        if (cancelled) return;
+
+        const pageViewport = pdfPage.getViewport({ scale: renderZoom / 100, rotation: effectiveRotation });
         const metrics = calculatePdfCanvasMetrics({
           pageWidth: pageViewport.width,
           pageHeight: pageViewport.height,
@@ -441,34 +498,39 @@ function PdfPage({
         });
         if (!metrics) throw new Error('The page dimensions are invalid.');
 
-        const renderViewport = pdfPage.getViewport({ scale: (zoom / 100) * metrics.outputScale });
-        scratchCanvas = window.document.createElement('canvas');
-        scratchCanvas.width = metrics.pixelWidth;
-        scratchCanvas.height = metrics.pixelHeight;
-        const scratchContext = scratchCanvas.getContext('2d', { alpha: false });
-        if (!scratchContext) throw new Error('Your browser could not allocate a canvas for this page.');
+        const renderViewport = pdfPage.getViewport({
+          scale: (renderZoom / 100) * metrics.outputScale,
+          rotation: effectiveRotation,
+        });
+        targetIndex = visibleCanvasIndexRef.current === 0 ? 1 : 0;
+        const targetCanvas = canvasRefs.current[targetIndex];
+        if (!targetCanvas) throw new Error('The PDF viewer could not allocate a display buffer.');
+        targetCanvas.width = metrics.pixelWidth;
+        targetCanvas.height = metrics.pixelHeight;
+        const targetContext = targetCanvas.getContext('2d', { alpha: false });
+        if (!targetContext) throw new Error('Your browser could not allocate a canvas for this page.');
 
-        task = pdfPage.render({ canvasContext: scratchContext, viewport: renderViewport, background: 'rgb(255, 255, 255)' });
+        task = pdfPage.render({ canvasContext: targetContext, viewport: renderViewport, background: 'rgb(255, 255, 255)' });
+        activeRenderTaskRef.current = task;
         await task.promise;
-        if (cancelled || !canvasRef.current) return;
+        if (activeRenderTaskRef.current === task) activeRenderTaskRef.current = null;
+        if (cancelled || !canvasRefs.current[targetIndex]) return;
 
-        const visibleCanvas = canvasRef.current;
-        visibleCanvas.width = scratchCanvas.width;
-        visibleCanvas.height = scratchCanvas.height;
-        visibleCanvas.style.width = `${pageViewport.width}px`;
-        visibleCanvas.style.height = `${pageViewport.height}px`;
-        const visibleContext = visibleCanvas.getContext('2d', { alpha: false });
-        if (!visibleContext) throw new Error('Your browser could not display this page.');
-        visibleContext.drawImage(scratchCanvas, 0, 0);
+        visibleCanvasIndexRef.current = targetIndex;
+        setVisibleCanvasIndex(targetIndex);
+        setHasRenderedPage(true);
       } catch (error) {
+        if (task && activeRenderTaskRef.current === task) activeRenderTaskRef.current = null;
+        if (targetIndex >= 0 && targetIndex !== visibleCanvasIndexRef.current) {
+          const failedCanvas = canvasRefs.current[targetIndex];
+          if (failedCanvas) {
+            failedCanvas.width = 0;
+            failedCanvas.height = 0;
+          }
+        }
         if (!cancelled && error?.name !== 'RenderingCancelledException') {
           console.warn(`Could not render page ${pageIndex + 1}`, error);
           setRenderError(`Page ${pageIndex + 1} could not be rendered. Try a different zoom level or retry the page.`);
-        }
-      } finally {
-        if (scratchCanvas) {
-          scratchCanvas.width = 0;
-          scratchCanvas.height = 0;
         }
       }
     };
@@ -478,7 +540,7 @@ function PdfPage({
       cancelled = true;
       task?.cancel();
     };
-  }, [pdfPage, pageIndex, zoom, near, renderVersion]);
+  }, [pdfPage, pageIndex, zoom, renderZoom, effectiveRotation, near, renderVersion]);
 
   return (
     <div className={`document-page-record ${active ? 'active' : ''}`} data-page-index={pageIndex} ref={recordRef}>
@@ -487,13 +549,25 @@ function PdfPage({
         <span>{active ? 'CURRENT PAGE' : 'PDF PAGE'}</span>
       </div>
       <div className="pdf-page-shell" style={{ width: visiblePageSize.width, height: visiblePageSize.height }}>
-        {near && pdfPage ? <canvas ref={canvasRef} className="pdf-canvas" /> : near && pageLoadError ? <div className="pdf-page-render-error" role="alert"><AlertCircle size={20} /><span>{pageLoadError}</span><button type="button" className="page-render-retry" onClick={() => setPageLoadVersion((value) => value + 1)}>Retry page</button></div> : <div className="pdf-page-placeholder" />}
+        {near && pdfPage ? (
+          <>
+            {!hasRenderedPage && <div className="pdf-page-placeholder" />}
+            <canvas ref={setFirstCanvasRef} className={`pdf-canvas ${visibleCanvasIndex === 0 ? 'is-visible' : ''}`} aria-hidden="true" />
+            <canvas ref={setSecondCanvasRef} className={`pdf-canvas ${visibleCanvasIndex === 1 ? 'is-visible' : ''}`} aria-hidden="true" />
+          </>
+        ) : near && pageLoadError ? (
+          <div className="pdf-page-render-error" role="alert"><AlertCircle size={20} /><span>{pageLoadError}</span><button type="button" className="page-render-retry" onClick={() => setPageLoadVersion((value) => value + 1)}>Retry page</button></div>
+        ) : (
+          <div className="pdf-page-placeholder" />
+        )}
         {near && pdfPage && (
           <AnnotationLayer
             annotations={annotations}
             currentPage={pageIndex}
             pageSize={visiblePageSize}
             zoom={zoom}
+            pinchActive={pinchActive}
+            pinchActiveRef={pinchActiveRef}
             tool={tool}
             readOnly={readOnly}
             currentColor={currentColor}
@@ -653,6 +727,8 @@ function AnnotationLayer({
   currentPage,
   pageSize,
   zoom,
+  pinchActive,
+  pinchActiveRef,
   tool,
   readOnly,
   currentColor,
@@ -669,6 +745,13 @@ function AnnotationLayer({
   const dragRef = useRef(null);
   const [draft, setDraft] = useState(null);
 
+  useEffect(() => {
+    if (!pinchActive) return;
+    draftRef.current = null;
+    dragRef.current = null;
+    setDraft(null);
+  }, [pinchActive]);
+
   const pointFromEvent = useCallback((event) => {
     const rect = layerRef.current?.getBoundingClientRect();
     if (!rect) return { x: 0, y: 0 };
@@ -679,6 +762,13 @@ function AnnotationLayer({
   }, []);
 
   const handlePointerDown = (event) => {
+    if (pinchActive || pinchActiveRef.current) {
+      event.preventDefault();
+      draftRef.current = null;
+      dragRef.current = null;
+      setDraft(null);
+      return;
+    }
     const point = pointFromEvent(event);
     const resizeTarget = event.target.closest?.('[data-resize-id]');
     const target = event.target.closest?.('[data-annotation-id]');
@@ -777,6 +867,7 @@ function AnnotationLayer({
   };
 
   const handlePointerMove = (event) => {
+    if (pinchActive || pinchActiveRef.current) return;
     const point = pointFromEvent(event);
     const drag = dragRef.current;
     if (drag && drag.pointerId === event.pointerId) {
@@ -813,6 +904,12 @@ function AnnotationLayer({
   };
 
   const handlePointerUp = (event) => {
+    if (pinchActive || pinchActiveRef.current) {
+      draftRef.current = null;
+      dragRef.current = null;
+      setDraft(null);
+      return;
+    }
     const drag = dragRef.current;
     if (drag && drag.pointerId === event.pointerId) {
       if (drag.moved) commitAnnotations(drag.originalAnnotations);
@@ -850,17 +947,21 @@ function AnnotationLayer({
     const width = Math.abs(current.x - start.x);
     const height = Math.abs(current.y - start.y);
     const isShape = SHAPE_TOOL_IDS.includes(type);
+    const shapeType = isShape ? (type === 'shape' ? 'rectangle' : type) : undefined;
+    const shapePoints = isShape && POLYGON_TOOL_IDS.includes(shapeType)
+      ? polygonVertices(shapeType, left, top, Math.max(width, 0.005), Math.max(height, 0.005))
+      : [start, current];
     if (isFreehand || width > 0.003 || height > 0.003) {
       const annotation = {
         id: makeId(),
         type: isShape ? 'shape' : type,
-        shapeType: isShape ? (type === 'shape' ? 'rectangle' : type) : undefined,
+        shapeType,
         pageIndex: currentPage,
         x: left,
         y: top,
         w: Math.max(width, 0.005),
         h: Math.max(height, type === 'highlight' ? 0.018 : 0.005),
-        points: isFreehand ? points : isShape ? [start, current] : undefined,
+        points: isFreehand ? points : isShape ? shapePoints : undefined,
         color: currentColor,
         size: 22,
         opacity: 0.34,
@@ -1046,6 +1147,10 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
   const [documentName, setDocumentName] = useState('Untitled.pdf');
   const [pageIndex, setPageIndex] = useState(0);
   const [zoom, setZoom] = useState(82);
+  const [zoomControlOpen, setZoomControlOpen] = useState(false);
+  const [pageRotations, setPageRotations] = useState({});
+  const [rotationPending, setRotationPending] = useState(false);
+  const [pinchActive, setPinchActive] = useState(false);
   const [tool, setTool] = useState('select');
   const [currentColor, setCurrentColor] = useState(DEFAULT_COLOR);
   const [strokeWidthPreferences, setStrokeWidthPreferences] = useState(() => readStrokeWidthPreferences());
@@ -1060,10 +1165,17 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const fileInputRef = useRef(null);
   const pageStageRef = useRef(null);
+  const zoomControlsRef = useRef(null);
   const pendingPageScrollRef = useRef(null);
+  const pendingZoomAnchorRef = useRef(null);
+  const pinchGestureRef = useRef(null);
+  const pinchActiveRef = useRef(false);
+  const rotationPendingRef = useRef(false);
+  const zoomRef = useRef(zoom);
   const toastTimerRef = useRef(null);
   const propertyEditSnapshotRef = useRef(null);
   const editableRoleRef = useRef(canEditPdf);
+  zoomRef.current = zoom;
 
   useEffect(() => {
     if (!pdfDocument) return undefined;
@@ -1073,6 +1185,22 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
   useEffect(() => {
     writeStrokeWidthPreferences(strokeWidthPreferences);
   }, [strokeWidthPreferences]);
+
+  useEffect(() => {
+    if (!zoomControlOpen) return undefined;
+    const closeWhenOutside = (event) => {
+      if (!zoomControlsRef.current?.contains(event.target)) setZoomControlOpen(false);
+    };
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') setZoomControlOpen(false);
+    };
+    document.addEventListener('pointerdown', closeWhenOutside);
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeWhenOutside);
+      window.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [zoomControlOpen]);
 
   const pageCount = pdfDocument?.numPages || 0;
   const pageSize = pageSizes[pageIndex] || { width: 612 * zoom / 100, height: 792 * zoom / 100 };
@@ -1112,6 +1240,163 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
       return { ...current, [index]: size };
     });
   }, []);
+
+  const captureZoomAnchor = useCallback((clientX, clientY) => {
+    const stage = pageStageRef.current;
+    if (!stage) return null;
+    const stageRect = stage.getBoundingClientRect();
+    const screenX = Number.isFinite(clientX) ? clientX : stageRect.left + stage.clientWidth / 2;
+    const screenY = Number.isFinite(clientY) ? clientY : stageRect.top + stage.clientHeight / 2;
+    const shells = [...stage.querySelectorAll('.pdf-page-shell')];
+    if (!shells.length) return null;
+    let shell = shells.find((item) => {
+      const bounds = item.getBoundingClientRect();
+      return screenX >= bounds.left && screenX <= bounds.right && screenY >= bounds.top && screenY <= bounds.bottom;
+    });
+    if (!shell) shell = stage.querySelector(`[data-page-index="${pageIndex}"] .pdf-page-shell`) || shells[0];
+    const bounds = shell.getBoundingClientRect();
+    const record = shell.closest('[data-page-index]');
+    return {
+      pageIndex: Number(record?.dataset.pageIndex ?? pageIndex),
+      x: clamp((screenX - bounds.left) / Math.max(bounds.width, 1)),
+      y: clamp((screenY - bounds.top) / Math.max(bounds.height, 1)),
+      stageX: screenX - stageRect.left,
+      stageY: screenY - stageRect.top,
+    };
+  }, [pageIndex]);
+
+  const zoomTo = useCallback((value, clientX, clientY, anchorOverride = null) => {
+    if (!pdfDocument) return;
+    const nextZoom = clampEditorZoom(value);
+    if (Math.abs(nextZoom - zoomRef.current) < 0.01) return;
+    pendingZoomAnchorRef.current = anchorOverride || captureZoomAnchor(clientX, clientY);
+    setZoom(nextZoom);
+  }, [pdfDocument, captureZoomAnchor]);
+  const captureZoomAnchorRef = useRef(captureZoomAnchor);
+  const zoomToRef = useRef(zoomTo);
+  captureZoomAnchorRef.current = captureZoomAnchor;
+  zoomToRef.current = zoomTo;
+
+  const rotatePage = useCallback(async (direction) => {
+    if (!pdfDocument || busy || rotationPendingRef.current) return;
+    const currentRotation = pageRotations[pageIndex] || 0;
+    const nextRotation = normalizePageRotation(currentRotation + direction);
+    if (nextRotation === currentRotation) return;
+    rotationPendingRef.current = true;
+    setRotationPending(true);
+    try {
+      const displayPage = await pdfDocument.getPage(pageIndex + 1);
+      const pageRotation = Number(displayPage.rotate) || 0;
+      const sourceViewport = displayPage.getViewport({
+        scale: 1,
+        rotation: normalizePageRotation(pageRotation + currentRotation),
+      });
+      const targetViewport = displayPage.getViewport({
+        scale: 1,
+        rotation: normalizePageRotation(pageRotation + nextRotation),
+      });
+      const transformList = (list) => list.map((annotation) => annotation.pageIndex === pageIndex
+        ? transformAnnotationBetweenViewports(annotation, sourceViewport, targetViewport)
+        : annotation);
+      const pendingPropertySnapshot = propertyEditSnapshotRef.current;
+      if (pendingPropertySnapshot) {
+        propertyEditSnapshotRef.current = null;
+        setUndoStack((stack) => [...stack, pendingPropertySnapshot].slice(-60));
+        setRedoStack([]);
+      }
+      setAnnotations((items) => transformList(items));
+      setUndoStack((items) => items.map((snapshot) => transformList(snapshot)));
+      setRedoStack((items) => items.map((snapshot) => transformList(snapshot)));
+      setPageRotations((items) => ({ ...items, [pageIndex]: nextRotation }));
+      setSelectedId(null);
+      if (canEditPdf) setDirty(true);
+      showToast(`Page rotated ${direction > 0 ? 'clockwise' : 'counterclockwise'}`);
+    } catch (error) {
+      console.error(error);
+      showToast('Could not rotate this page.');
+    } finally {
+      rotationPendingRef.current = false;
+      setRotationPending(false);
+    }
+  }, [pdfDocument, pageRotations, pageIndex, canEditPdf, busy, showToast]);
+
+  useLayoutEffect(() => {
+    const anchor = pendingZoomAnchorRef.current;
+    const stage = pageStageRef.current;
+    if (!anchor || !stage) return;
+    const shell = stage.querySelector(`[data-page-index="${anchor.pageIndex}"] .pdf-page-shell`);
+    if (!shell) {
+      pendingZoomAnchorRef.current = null;
+      return;
+    }
+    const stageBounds = stage.getBoundingClientRect();
+    const shellBounds = shell.getBoundingClientRect();
+    const desiredClientX = stageBounds.left + anchor.stageX;
+    const desiredClientY = stageBounds.top + anchor.stageY;
+    const targetClientX = shellBounds.left + anchor.x * shellBounds.width;
+    const targetClientY = shellBounds.top + anchor.y * shellBounds.height;
+    stage.scrollLeft += targetClientX - desiredClientX;
+    stage.scrollTop += targetClientY - desiredClientY;
+    pendingZoomAnchorRef.current = null;
+  }, [zoom]);
+
+  useEffect(() => {
+    const stage = pageStageRef.current;
+    if (!pdfDocument || !stage) return undefined;
+
+    const handleWheel = (event) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      zoomToRef.current(zoomEditorFromWheel(zoomRef.current, event.deltaY, event.deltaMode, stage.clientHeight), event.clientX, event.clientY);
+    };
+    const handleTouchStart = (event) => {
+      if (event.touches.length !== 2) return;
+      event.preventDefault();
+      const [firstTouch, secondTouch] = event.touches;
+      const centerX = (firstTouch.clientX + secondTouch.clientX) / 2;
+      const centerY = (firstTouch.clientY + secondTouch.clientY) / 2;
+      const distance = getPinchDistance(firstTouch, secondTouch);
+      if (distance < 1) return;
+      pinchGestureRef.current = {
+        distance,
+        startingZoom: zoomRef.current,
+        anchor: captureZoomAnchorRef.current(centerX, centerY),
+      };
+      pinchActiveRef.current = true;
+      setPinchActive(true);
+    };
+    const handleTouchMove = (event) => {
+      const gesture = pinchGestureRef.current;
+      if (!gesture || event.touches.length !== 2) return;
+      event.preventDefault();
+      const distance = getPinchDistance(event.touches[0], event.touches[1]);
+      zoomToRef.current(gesture.startingZoom * distance / gesture.distance, undefined, undefined, gesture.anchor);
+    };
+    const finishTouchGesture = (event) => {
+      const cancelled = event.type === 'touchcancel';
+      if (cancelled || event.touches.length < 2) pinchGestureRef.current = null;
+      if (cancelled || event.touches.length === 0) {
+        pinchActiveRef.current = false;
+        setPinchActive(false);
+      }
+    };
+
+    stage.addEventListener('wheel', handleWheel, { passive: false });
+    stage.addEventListener('touchstart', handleTouchStart, { passive: false });
+    stage.addEventListener('touchmove', handleTouchMove, { passive: false });
+    stage.addEventListener('touchend', finishTouchGesture, { passive: false });
+    stage.addEventListener('touchcancel', finishTouchGesture, { passive: false });
+    return () => {
+      stage.removeEventListener('wheel', handleWheel);
+      stage.removeEventListener('touchstart', handleTouchStart);
+      stage.removeEventListener('touchmove', handleTouchMove);
+      stage.removeEventListener('touchend', finishTouchGesture);
+      stage.removeEventListener('touchcancel', finishTouchGesture);
+      pinchGestureRef.current = null;
+      pinchActiveRef.current = false;
+      setPinchActive(false);
+    };
+  }, [pdfDocument]);
 
   const focusPage = useCallback((index) => {
     const stage = pageStageRef.current;
@@ -1276,6 +1561,8 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
       setSelectedId(null);
       setUndoStack([]);
       setRedoStack([]);
+      setPageRotations({});
+      setZoomControlOpen(false);
       setDirty(false);
     }
   };
@@ -1347,8 +1634,10 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
       addPageLike(document, pageIndex);
       const bytes = await document.save();
       const addedIndex = document.getPageCount() - 1;
+      const sourceRotation = pageRotations[pageIndex] || 0;
       pendingPageScrollRef.current = addedIndex;
       await savePdfBytes(bytes, addedIndex);
+      setPageRotations((rotations) => ({ ...rotations, [addedIndex]: sourceRotation }));
       showToast('Blank page added');
     } catch (error) {
       console.error(error);
@@ -1371,10 +1660,17 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
         .filter((item) => item.pageIndex === pageIndex)
         .map((item) => ({ ...item, id: makeId(), pageIndex: insertionIndex }));
       const shifted = annotations.map((item) => item.pageIndex > pageIndex ? { ...item, pageIndex: item.pageIndex + 1 } : item);
+      const nextPageRotations = {};
+      Object.entries(pageRotations).forEach(([rawIndex, rotation]) => {
+        const oldIndex = Number(rawIndex);
+        nextPageRotations[oldIndex > pageIndex ? oldIndex + 1 : oldIndex] = rotation;
+      });
+      nextPageRotations[insertionIndex] = pageRotations[pageIndex] || 0;
       setAnnotations([...shifted, ...copiedAnnotations]);
       pendingPageScrollRef.current = insertionIndex;
       await savePdfBytes(bytes, insertionIndex);
       setAnnotations([...shifted, ...copiedAnnotations]);
+      setPageRotations(nextPageRotations);
       setDirty(true);
       showToast('Page duplicated');
     } catch (error) {
@@ -1400,10 +1696,17 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
       const nextAnnotations = annotations
         .filter((item) => item.pageIndex !== deletedIndex)
         .map((item) => item.pageIndex > deletedIndex ? { ...item, pageIndex: item.pageIndex - 1 } : item);
+      const nextPageRotations = {};
+      Object.entries(pageRotations).forEach(([rawIndex, rotation]) => {
+        const oldIndex = Number(rawIndex);
+        if (oldIndex < deletedIndex) nextPageRotations[oldIndex] = rotation;
+        else if (oldIndex > deletedIndex) nextPageRotations[oldIndex - 1] = rotation;
+      });
       const nextPage = Math.min(deletedIndex, pageCount - 2);
       pendingPageScrollRef.current = nextPage;
       await savePdfBytes(bytes, nextPage);
       setAnnotations(nextAnnotations);
+      setPageRotations(nextPageRotations);
       setDirty(true);
       showToast('Page removed');
     } catch (error) {
@@ -1431,6 +1734,11 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
     setBusy(true);
     try {
       const document = await PDFDocument.load(pdfBytes.slice());
+      Object.entries(pageRotations).forEach(([pageIndex, rotation]) => {
+        if (!rotation) return;
+        const page = document.getPage(Number(pageIndex));
+        page.setRotation(degrees(normalizePageRotation(page.getRotation().angle + rotation)));
+      });
       const regular = await document.embedFont(StandardFonts.Helvetica);
       const italic = await document.embedFont(StandardFonts.HelveticaOblique);
       const bold = await document.embedFont(StandardFonts.HelveticaBold);
@@ -1449,8 +1757,9 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
         .map((annotation) => annotation.pageIndex))];
       const pageCoordinateSystems = new Map(await Promise.all(annotationPageIndexes.map(async (pageIndex) => {
         const displayPage = await pdfDocument.getPage(pageIndex + 1);
+        const pageRotation = normalizePageRotation((Number(displayPage.rotate) || 0) + (pageRotations[pageIndex] || 0));
         return [pageIndex, {
-          viewport: displayPage.getViewport({ scale: 1 }),
+          viewport: displayPage.getViewport({ scale: 1, rotation: pageRotation }),
           userUnit: getPdfUserUnit(displayPage),
         }];
       })));
@@ -1541,7 +1850,9 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
             }
             return;
           }
-          const vertices = polygonVertices(shapeType, annotation.x, annotation.y, annotation.w, annotation.h);
+          const vertices = annotation.points?.length > 2
+            ? annotation.points
+            : polygonVertices(shapeType, annotation.x, annotation.y, annotation.w, annotation.h);
           if (vertices.length > 1) {
             vertices.forEach((vertex, index) => {
               const next = vertices[(index + 1) % vertices.length];
@@ -1628,18 +1939,19 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
     }
   };
 
-  const handleZoom = (value) => setZoom(Math.min(200, Math.max(40, value)));
+  const handleZoom = (value) => zoomTo(value);
 
   const handleFit = () => {
     if (!pdfDocument) return;
     pdfDocument.getPage(pageIndex + 1).then((page) => {
-      const base = page.getViewport({ scale: 1 });
+      const rotation = normalizePageRotation((Number(page.rotate) || 0) + (pageRotations[pageIndex] || 0));
+      const base = page.getViewport({ scale: 1, rotation });
       const workspace = document.querySelector('.canvas-workspace');
       if (!workspace) return;
       const availableWidth = workspace.clientWidth - 96;
       const availableHeight = workspace.clientHeight - 72;
-      const nextZoom = Math.floor(Math.min(availableWidth / base.width, availableHeight / base.height, 1.4) * 100);
-      handleZoom(Math.max(40, Math.min(150, nextZoom)));
+      const fittedZoom = Math.min(availableWidth / base.width, availableHeight / base.height) * 100;
+      handleZoom(Math.min(MAX_EDITOR_ZOOM, Math.max(MIN_EDITOR_ZOOM, fittedZoom)));
     });
   };
 
@@ -1809,6 +2121,7 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
                     key={`${index}-${pageCount}`}
                     document={pdfDocument}
                     pageNumber={index + 1}
+                    rotation={pageRotations[index] || 0}
                     active={pageIndex === index}
                     onClick={() => goToPage(index)}
                   />
@@ -1843,15 +2156,42 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
               <div className="active-tool-caption"><span className="active-tool-indicator" style={{ background: tool === 'select' ? '#7768d6' : currentColor }} /><span>{canEditPdf ? activeTool.label : 'Preview'}</span><span className="tool-caption-hint">{!canEditPdf ? 'Read-only viewing' : tool === 'select' ? 'Click an item to select it' : ['highlight', 'whiteout', ...SHAPE_TOOL_IDS, ...FREEHAND_TOOL_IDS].includes(tool) ? 'Click and drag on the page' : 'Click to place on the page'}</span></div>
             </div>
             <div className="canvas-toolbar-right">
-              <button type="button" className="toolbar-icon-button zoom-control" onClick={() => handleZoom(zoom - 10)} disabled={!pdfDocument || zoom <= 40} aria-label="Zoom out" title="Zoom out">
-                <ZoomOut size={16} />
-              </button>
-              <button type="button" className="zoom-value" onClick={handleFit} disabled={!pdfDocument} title="Fit page to workspace">{zoom}%</button>
-              <button type="button" className="toolbar-icon-button zoom-control" onClick={() => handleZoom(zoom + 10)} disabled={!pdfDocument || zoom >= 200} aria-label="Zoom in" title="Zoom in">
-                <ZoomIn size={16} />
-              </button>
+              <div className="zoom-control-group" ref={zoomControlsRef}>
+                <button type="button" className="toolbar-icon-button zoom-control" onClick={() => handleZoom(zoom - 10)} disabled={!pdfDocument || zoom <= MIN_EDITOR_ZOOM} aria-label="Zoom out" title="Zoom out">
+                  <ZoomOut size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="zoom-value"
+                  onClick={() => setZoomControlOpen((open) => !open)}
+                  disabled={!pdfDocument}
+                  title="Open zoom and page rotation controls"
+                  aria-label={`Zoom and page rotation controls, current zoom ${Math.round(zoom)} percent`}
+                  aria-haspopup="dialog"
+                  aria-expanded={zoomControlOpen}
+                >
+                  {Number.isInteger(zoom) ? zoom : zoom.toFixed(1)}%
+                </button>
+                <button type="button" className="toolbar-icon-button zoom-control" onClick={() => handleZoom(zoom + 10)} disabled={!pdfDocument || zoom >= MAX_EDITOR_ZOOM} aria-label="Zoom in" title="Zoom in">
+                  <ZoomIn size={16} />
+                </button>
+                {zoomControlOpen && (
+                  <div className="zoom-control-popover" role="dialog" aria-label="Zoom and page rotation">
+                    <div className="zoom-popover-heading"><span>ZOOM LEVEL</span><strong>{Number.isInteger(zoom) ? zoom : zoom.toFixed(1)}%</strong></div>
+                    <input className="zoom-popover-slider" type="range" min={MIN_EDITOR_ZOOM} max={MAX_EDITOR_ZOOM} step="0.1" value={zoom} onChange={(event) => handleZoom(Number(event.target.value))} aria-label="PDF zoom level" />
+                    <div className="zoom-popover-scale"><span>{MIN_EDITOR_ZOOM}%</span><span>{MAX_EDITOR_ZOOM}%</span></div>
+                    <p className="zoom-popover-hint">Use Ctrl/⌘ + scroll, or pinch on a touch screen.</p>
+                    <div className="zoom-popover-divider" />
+                    <div className="zoom-popover-rotation-heading"><span>ROTATE CURRENT PAGE</span><strong>{pageRotations[pageIndex] || 0}° offset</strong></div>
+                    <div className="zoom-popover-rotation-actions">
+                      <button type="button" onClick={() => { void rotatePage(-90); }} disabled={!pdfDocument || busy || rotationPending} aria-label="Rotate page counterclockwise" title="Rotate 90 degrees counterclockwise"><RotateCcw size={16} /><span>Left 90°</span></button>
+                      <button type="button" onClick={() => { void rotatePage(90); }} disabled={!pdfDocument || busy || rotationPending} aria-label="Rotate page clockwise" title="Rotate 90 degrees clockwise"><RotateCw size={16} /><span>Right 90°</span></button>
+                    </div>
+                  </div>
+                )}
+              </div>
               <span className="toolbar-divider" />
-              <button type="button" className="fit-button" onClick={handleFit} disabled={!pdfDocument}><span>Fit</span><span className="fit-glyph">↗</span></button>
+              <button type="button" className="fit-button" onClick={() => { handleFit(); setZoomControlOpen(false); }} disabled={!pdfDocument} title="Fit page to workspace"><span>Fit</span><span className="fit-glyph">↗</span></button>
               <span className="toolbar-divider desktop-divider" />
               {canEditPdf && <button type="button" className="toolbar-icon-button delete-page-button" onClick={handleDeletePage} disabled={pageCount <= 1 || busy} title="Remove current page" aria-label="Remove current page">
                 <Trash2 size={15} />
@@ -1885,6 +2225,9 @@ function App({ user, profile, onSignOut, onOpenAdminPanel }) {
                       pageIndex={index}
                       pageStageRef={pageStageRef}
                       zoom={zoom}
+                      rotation={pageRotations[index] || 0}
+                      pinchActive={pinchActive}
+                      pinchActiveRef={pinchActiveRef}
                       active={pageIndex === index}
                       annotations={annotations}
                       tool={tool}

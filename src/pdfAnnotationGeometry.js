@@ -14,6 +14,47 @@ export function mapNormalizedPointToPdf(viewport, point) {
   return toPdfPoint(viewport, point.x * viewport.width, point.y * viewport.height);
 }
 
+export function mapPdfPointToNormalized(viewport, point) {
+  if (!viewport || typeof viewport.convertToViewportPoint !== 'function') {
+    throw new TypeError('A PDF.js viewport is required to map page coordinates.');
+  }
+  const [x, y] = viewport.convertToViewportPoint(point.x, point.y);
+  return { x: x / viewport.width, y: y / viewport.height };
+}
+
+export function transformNormalizedPointBetweenViewports(point, sourceViewport, targetViewport) {
+  return mapPdfPointToNormalized(targetViewport, mapNormalizedPointToPdf(sourceViewport, point));
+}
+
+export function transformAnnotationBetweenViewports(annotation, sourceViewport, targetViewport) {
+  const corners = [
+    { x: annotation.x, y: annotation.y },
+    { x: annotation.x + annotation.w, y: annotation.y },
+    { x: annotation.x, y: annotation.y + annotation.h },
+    { x: annotation.x + annotation.w, y: annotation.y + annotation.h },
+  ].map((point) => transformNormalizedPointBetweenViewports(point, sourceViewport, targetViewport));
+  const minX = Math.min(...corners.map(({ x }) => x));
+  const maxX = Math.max(...corners.map(({ x }) => x));
+  const minY = Math.min(...corners.map(({ y }) => y));
+  const maxY = Math.max(...corners.map(({ y }) => y));
+  return {
+    ...annotation,
+    x: minX,
+    y: minY,
+    w: maxX - minX,
+    h: maxY - minY,
+    points: Array.isArray(annotation.points)
+      ? annotation.points.map((point) => transformNormalizedPointBetweenViewports(point, sourceViewport, targetViewport))
+      : annotation.points,
+  };
+}
+
+export function normalizePageRotation(value) {
+  const angle = Number(value);
+  if (!Number.isFinite(angle)) return 0;
+  return ((Math.round(angle / 90) * 90) % 360 + 360) % 360;
+}
+
 export function mapViewportRectToPdf(viewport, rectangle) {
   const x1 = rectangle.x;
   const y1 = rectangle.y;

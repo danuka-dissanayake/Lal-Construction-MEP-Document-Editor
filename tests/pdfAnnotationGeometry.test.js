@@ -8,7 +8,10 @@ import {
   mapNormalizedPointToPdf,
   mapNormalizedRectToPdf,
   mapViewportRectToPdf,
+  normalizePageRotation,
   toPdfUserUnits,
+  transformAnnotationBetweenViewports,
+  transformNormalizedPointBetweenViewports,
 } from '../src/pdfAnnotationGeometry.js';
 import { addPageLike } from '../src/pdfPageGeometry.js';
 
@@ -77,6 +80,66 @@ test('rotated and cropped pages map their visible corners to the correct PDF cro
     assertClose(rect.width, crop[2], `${spec.name} crop width`);
     assertClose(rect.height, crop[3], `${spec.name} crop height`);
   }
+});
+
+test('view-only page rotations keep annotations attached to the same PDF content', async (context) => {
+  const document = await makePdfJsDocument();
+  context.after(() => document.destroy());
+  const sourcePoint = { x: 0.23, y: 0.37 };
+  const sourcePolygonPoints = [sourcePoint, { x: 0.61, y: 0.42 }, { x: 0.48, y: 0.76 }];
+
+  for (let index = 0; index < PAGE_SPECS.length; index += 1) {
+    const page = await document.getPage(index + 1);
+    const startingRotation = normalizePageRotation(Number(page.rotate) || 0);
+    const sourceViewport = page.getViewport({ scale: 1, rotation: startingRotation });
+    for (const step of [90, 180, 270]) {
+      const targetViewport = page.getViewport({ scale: 1, rotation: normalizePageRotation(startingRotation + step) });
+      const transformedPoint = transformNormalizedPointBetweenViewports(sourcePoint, sourceViewport, targetViewport);
+      const originalPdfPoint = mapNormalizedPointToPdf(sourceViewport, sourcePoint);
+      const transformedPdfPoint = mapNormalizedPointToPdf(targetViewport, transformedPoint);
+      assertClose(transformedPdfPoint.x, originalPdfPoint.x, `${PAGE_SPECS[index].name} rotated point x at ${step}`);
+      assertClose(transformedPdfPoint.y, originalPdfPoint.y, `${PAGE_SPECS[index].name} rotated point y at ${step}`);
+
+      const transformedAnnotation = transformAnnotationBetweenViewports({
+        pageIndex: index,
+        type: 'pen',
+        x: 0.23,
+        y: 0.37,
+        w: 0.38,
+        h: 0.39,
+        points: sourcePolygonPoints,
+      }, sourceViewport, targetViewport);
+      assert.equal(transformedAnnotation.pageIndex, index);
+      for (const [pointIndex, transformed] of transformedAnnotation.points.entries()) {
+        const expected = mapNormalizedPointToPdf(sourceViewport, sourcePolygonPoints[pointIndex]);
+        const actual = mapNormalizedPointToPdf(targetViewport, transformed);
+        assertClose(actual.x, expected.x, `${PAGE_SPECS[index].name} polygon point ${pointIndex} x at ${step}`);
+        assertClose(actual.y, expected.y, `${PAGE_SPECS[index].name} polygon point ${pointIndex} y at ${step}`);
+      }
+    }
+  }
+});
+
+test('page rotation values normalize to quarter turns', () => {
+  assert.equal(normalizePageRotation(90), 90);
+  assert.equal(normalizePageRotation(-90), 270);
+  assert.equal(normalizePageRotation(450), 90);
+  assert.equal(normalizePageRotation(83), 90);
+  assert.equal(normalizePageRotation(Number.NaN), 0);
+});
+
+test('export rotation composes with a page\'s existing PDF rotation', async (context) => {
+  const pdf = await PDFDocument.create();
+  const page = pdf.addPage([612, 792]);
+  page.setRotation(degrees(90));
+  page.setRotation(degrees(normalizePageRotation(page.getRotation().angle + 90)));
+  const loaded = await pdfjsLib.getDocument({ data: new Uint8Array(await pdf.save()), isEvalSupported: false }).promise;
+  context.after(() => loaded.destroy());
+  const rotatedPage = await loaded.getPage(1);
+  const viewport = rotatedPage.getViewport({ scale: 1, rotation: rotatedPage.rotate });
+  assert.equal(rotatedPage.rotate, 180);
+  assert.equal(viewport.width, 612);
+  assert.equal(viewport.height, 792);
 });
 
 test('PDF text baseline rotation follows the page viewport so exported text stays upright', async (context) => {
